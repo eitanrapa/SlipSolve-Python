@@ -74,6 +74,8 @@ STAGES = ("A", "B", "C0", "C", "D", "E", "X", "report")
 _PARENT = {"B.pkl": "A.pkl", "C0.pkl": "B.pkl", "C.pkl": "C0.pkl", "final.pkl": "C.pkl"}
 #: The degree of each nuisance kind's polynomial.
 RAMP_DEGREE = {"none": None, "offset": 0, "linear": 1, "quadratic": 2, "cubic": 3}
+#: The fewest pixels a far-field sigma is measured on (half of a map smaller than twice that).
+FAR_PIXELS = 2000
 
 
 @dataclass
@@ -111,7 +113,8 @@ class Recipe:
             every region).
         sigma: How each series' sigma is measured from the latest model. `"far"`: its
             residual beyond `sigma_far` of every trace, after its own nuisance terms, as
-            `sigma_block` block medians. `"whole"`: every pixel of a phase series after
+            `sigma_block` block medians; a map with too few pixels out there gives its
+            farthest ones. `"whole"`: every pixel of a phase series after
             region offsets and a plane, and every sample of an offsets series.
         sigma_far: See `sigma`, m.
         sigma_block: See `sigma`, m.
@@ -1092,10 +1095,15 @@ class Production:
             A = _nuisance_columns(regions[m], X[m], Y[m], 1)
             coef, *_ = np.linalg.lstsq(A, resid, rcond=None)
             return float(np.sqrt(np.mean((resid - A @ coef) ** 2)))
-        far = valid & (lat["dist"] > r.sigma_far) & np.isfinite(prediction)
-        if far.sum() < 2000:
-            self.log(f"    {s.name}: fewer than 2000 pixels beyond {r.sigma_far / 1e3:g} km; sigma from all of them")
-            far = valid & np.isfinite(prediction)
+        usable = valid & np.isfinite(prediction)
+        far = usable & (lat["dist"] > r.sigma_far)
+        least = min(FAR_PIXELS, int(usable.sum()) // 2)
+        if far.sum() < least:
+            # the farthest pixels there are: the whole map would count the misfit at the fault as noise
+            beyond = np.partition(lat["dist"][usable], -least)[-least]
+            far = usable & (lat["dist"] >= beyond)
+            self.log(f"    {s.name}: too few pixels beyond {r.sigma_far / 1e3:g} km; sigma from the {int(far.sum())} "
+                     f"farthest, beyond {beyond / 1e3:.1f} km")
         resid = (filled - prediction)[far]
         A = _nuisance_columns(regions[far], X[far], Y[far], RAMP_DEGREE[s.ramp])
         coef, *_ = np.linalg.lstsq(A, resid, rcond=None)

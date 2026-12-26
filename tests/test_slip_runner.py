@@ -6,6 +6,7 @@ mesh, its check and the report. The moment must come back, a second run must res
 the checkpoints without solving again, and the outputs must be complete.
 """
 
+import dataclasses
 import json
 
 import numpy as np
@@ -316,6 +317,27 @@ def test_the_sigma_is_measured_against_the_models_own_engine(planted, tmp_path):
     print(f"signal {rms(exact):.4f} m; half-space field off by {rms(half - exact):.5f}, "
           f"with the engine's difference {rms(prediction[valid] - exact):.5f}")
     assert rms(prediction[valid] - exact) < 0.15 * rms(half - exact)
+
+
+def test_a_map_with_few_far_pixels_is_not_weighted_by_its_misfit_at_the_fault(planted, tmp_path):
+    run, model, _, _ = planted
+    measured = {}
+    for far in (12e3, 30e3):                                    # enough pixels beyond it, and too few
+        prod = Production(tmp_path / f"far{far:g}", run.sheets, list(run.series.values()), echo=False,
+                          recipe=dataclasses.replace(run.recipe, sigma_far=far))
+        prod._setup_lattice()
+        dist = prod._lattice["dist"]
+        valid = np.ones(dist.shape, bool)
+        # a prediction that misses by 50 mm beside the fault, under 3 mm of noise everywhere
+        noise = np.random.default_rng(5).normal(0.0, 0.003, dist.shape)
+        prediction = np.where(dist < 8e3, 0.05, 0.0)
+        measured[far] = prod._sigma(run.series["asc"], noise, valid, None, prediction, model)
+        count = int((dist > far).sum())
+        whole = float(np.sqrt(np.mean((noise - prediction) ** 2)))
+        print(f"{count} of {dist.size} pixels beyond {far / 1e3:g} km: sigma {1e3 * measured[far]:.2f} mm "
+              f"(whole map {1e3 * whole:.1f})")
+        assert (count < dist.size // 2) == (far == 30e3)
+        assert measured[far] == pytest.approx(0.003, rel=0.1)
 
 
 def test_redoing_a_stage_redoes_the_later_ones(planted, tmp_path):

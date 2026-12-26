@@ -113,7 +113,8 @@ over its sigma, re-measured from the latest model every round:
 
 - `sigma="far"` (the default): the residual beyond `sigma_far` of every trace, after the
   series' own nuisance terms, as block medians `sigma_block` wide. The near field's model
-  error does not count as noise.
+  error does not count as noise. A map with fewer than 2000 such pixels gives its 2000
+  farthest, or the farther half of a small map.
 - `sigma="whole"`: every pixel of a phase series after region offsets and a plane, and
   every sample of an offsets series.
 
