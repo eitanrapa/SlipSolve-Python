@@ -386,7 +386,7 @@ class LayeredTDE:
         """
         tent_levelset(vertices, x, y, z, near, out, components, kernel,
                       TENT_GAIN if gain is None else gain, min_points, self._interfaces,
-                      self.tables.poisson)
+                      self.tables.poisson, batched=True)
 
     # -- strain at depth: the heterogeneous engine's E ------------------------------
     def strain(self, mesh, x, y, z, basis=None, workers=None):

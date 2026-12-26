@@ -270,3 +270,22 @@ def test_the_rule_splits_the_remainder_among_the_tents(two_layer_tables):
         peak = np.abs(want).max(axis=(1, 2, 3))
         error = (np.abs(engine.tent_field(v, x, y, z, components=(0, 1, 2)) - want).max(axis=(1, 2, 3)) / peak).max()
         assert error < 5e-4
+
+
+@pytest.mark.parametrize("top", [0.0, 400.0, 2500.0])
+def test_the_batched_tents_are_the_one_at_a_time_ones(two_layer_tables, top):
+    """`tent_field` sums its shrunk triangles in vectorised calls: the same numbers as one dislocation at a time."""
+    from slipsolve._tde import tde_disp_hs_unit
+    from slipsolve.layered_tde import TENT_GAIN, tent_levelset
+
+    engine = LayeredTDE(two_layer_tables)
+    triangle = np.array([[0.0, -600.0, -top], [100.0, 700.0, -top - 200.0], [50.0, 0.0, -top - 1300.0]])
+    rng = np.random.default_rng(3)
+    x, y = rng.uniform(-4e3, 4e3, (2, 60))
+    x[0], y[0] = 120.0, 30.0                                              # beside the element: the level integral's most points
+    z = np.zeros(x.size)
+    near = np.arange(x.size)
+    got, scalar = np.zeros((2, x.size, 3, 2, 3))
+    engine._tent_halfspace(triangle, x, y, z, near, got, [0, 1], tde_disp_hs_unit)
+    tent_levelset(triangle, x, y, z, near, scalar, [0, 1], tde_disp_hs_unit, TENT_GAIN, 2, engine.interfaces, two_layer_tables.poisson)
+    assert np.abs(got - scalar).max() < 1e-12 * np.abs(scalar).max()
