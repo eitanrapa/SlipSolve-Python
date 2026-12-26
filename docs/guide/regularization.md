@@ -72,6 +72,11 @@ print(curve.attrs["best_smoothing"], curve.attrs["best_rank"], curve.attrs["inte
 - One distant block can decide a close call. Before trusting a small margin, look
   at `cv_rms_spread` and `cv_rms_worst`, and try another fold count.
 
+**A recovery check** (`slipsolve.selection.recovery_check`) is a second opinion on a
+weight already chosen: the weight that would best recover that model from the same data and
+noise. It refines a reasonable choice and cannot rescue a poor one. The
+[production run](production.md#a-second-opinion) reports it beside every cross-validation.
+
 **Generalized cross-validation** (`gcv_curve`) is the closed-form approximation to
 leave-one-out (Craven & Wahba 1979), and tends to under-smooth on correlated noise for
 the reason above. **The L-curve** (`inversion.l_curve`, `plot_l_curve`) plots

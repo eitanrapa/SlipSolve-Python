@@ -12,14 +12,19 @@ rows, and picks the minimum. Given several partitions of the same data (the slab
 shifted), it averages their curves before choosing, which removes most of the dependence
 on where the edges fall.
 
+`recovery_check` is a second opinion on that choice: the weight that would best recover the
+chosen model from the same data.
+
 ```python
-from slipsolve.selection import NormalSystem, choose_rank, slab_folds
+from slipsolve.selection import NormalSystem, choose_rank, recovery_check, slab_folds
 
 system = NormalSystem(inversion, boundary_ratio=1e3, polarity=(-1, 0, 0))
 lam = system.lam_for_rank(60.0)
 folds = [slab_folds(obs, 12, direction, shift=k / 4)[0] for k in range(4)]
 choice = choose_rank(system, folds)
 model = inversion.solve(smoothing=choice.lam, boundary_ratio=1e3, polarity=(-1, 0, 0))
+check = recovery_check(system, choice.lam, lengths={"S1_asc": 12e3, "S1_dsc": 9e3})
+print(choice.rank, check.rank)
 ```
 """
 
@@ -35,6 +40,8 @@ from .regularize import slip_bounds
 CV_RANKS = (8.0, 250.0)
 #: The ratio between neighbouring smoothing weights on the coarse ladder.
 CV_STEP = 2.0 ** 0.5
+#: The steps of `CV_STEP` either way of the chosen weight that `recovery_check` tries.
+CHECK_STEPS = 8
 #: Two local minima of a cross-validation curve are one basin unless the curve rises by
 #: more than this fraction between them.
 BASIN_RISE = 0.01
@@ -572,3 +579,131 @@ def heldout_residuals(system, folds, lam, drop=None):
         r = system.d[ok] - system.A[ok, :n2] @ xf[:n2] - system.A[ok, n2:] @ xf[n2:]
         out[ok] = w[ok] * r
     return out
+
+
+@dataclass
+class RecoveryCheck:
+    """The outcome of `recovery_check`.
+
+    Attributes:
+        lam: The weight that would recover the chosen model best.
+        rank: Its effective rank.
+        chosen_lam: The weight that was checked.
+        chosen_rank: Its effective rank.
+        error: The slip error expected at `lam`, over the size of the chosen model (both rms over the fault's area).
+        chosen_error: The same at the chosen weight.
+        noise_level: The noise the chosen model's residuals imply, over what the row weights assume.
+        edge: Whether the minimum lies at an end of the weights tried, so that the best one may lie beyond.
+        table: Every weight tried: `lam`, `rank`, `error`, and its two parts, `smoothing` (what the smoothing
+            distorts) and `noise` (what the data noise adds), which add in squares.
+    """
+
+    lam: float
+    rank: float
+    chosen_lam: float
+    chosen_rank: float
+    error: float
+    chosen_error: float
+    noise_level: float
+    edge: bool
+    table: object = field(repr=False)
+
+    def to_dict(self):
+        """Everything but the table, as plain numbers for a JSON file."""
+        return dict(lam=self.lam, rank=self.rank, chosen_lam=self.chosen_lam, chosen_rank=self.chosen_rank,
+                    error=self.error, chosen_error=self.chosen_error, noise_level=self.noise_level,
+                    edge=self.edge)
+
+
+def _noise_normal(system, w, keep, lengths, block=1024):
+    """`(WA)' C (WA)`, with `C` the noise correlation of the weighted rows: `exp(-r / length)` within a track."""
+    x, y = (np.asarray(system.inversion.obs.ds[k].values, float) for k in ("x", "y"))
+    Q = np.zeros((system.P, system.P))
+    for name in np.unique(system._track):
+        rows = np.flatnonzero((system._track == name) & keep)
+        length = float(lengths.get(name, 0.0))
+        aw = system.A[rows] * w[rows, None]
+        if length <= 0:
+            Q += aw.T @ aw
+            continue
+        for a in range(0, rows.size, block):
+            part = rows[a:a + block]
+            r = np.hypot(x[part, None] - x[rows], y[part, None] - y[rows])
+            Q += aw[a:a + block].T @ (np.exp(-r / length) @ aw)
+    return 0.5 * (Q + Q.T)
+
+
+def recovery_check(system, lam, lengths=None, drop=None):
+    """The weight that would best recover the model at weight `lam`, as a `RecoveryCheck`.
+
+    A second opinion on `choose_rank`, without folds. The model at `lam` is taken as the true
+    slip, seen by the same data with noise of the size its residuals imply, and every weight
+    is scored by how far its solution would lie from it on average. In closed form, the
+    squared slip error over the fault's area is
+
+        |K^-1 D m - m|^2 + s^2 tr(K^-1 Q K^-1)
+
+    with `m` the chosen model, `D` the data's normal matrix, `K` the same with the smoothing
+    and edge rows, and `s^2 Q` the covariance of `(WA)'(Wd)` under the noise.
+
+    `lengths` maps a track to its noise's correlation length in metres (a correlation
+    `exp(-r / length)` between its rows). A track left out has independent noise, as GNSS has.
+
+    It refines a reasonable choice and cannot rescue a poor one: it aims at the chosen model,
+    so on a flat cross-validation curve it can agree with several quite different choices.
+    Its `error` is smaller than the model's own, because the chosen model has already lost
+    the detail the data cannot see. It is linear: the slip limits enter through the chosen
+    model alone, and parameters whose limits are equal are left out. Weights within a factor
+    `CV_STEP ** CHECK_STEPS` of `lam` are tried.
+    """
+    import pandas as pd
+
+    lengths = dict(lengths or {})
+    unknown = sorted(set(lengths) - set(system._track))
+    if unknown:
+        raise ValueError(f"lengths names tracks the data do not have: {unknown}")
+    keep = np.ones(system.d.size, bool) if drop is None else ~np.asarray(drop, bool)
+    D, _, w = system.normal(drop)
+    x = system.solve(lam, drop)
+    free = system.hi > system.lo
+    free[system.starved(keep)] = False
+    use = np.flatnonzero(free)
+    slip = use < 2 * system.n
+    m = x[use[slip]]
+    area = np.tile(system.inversion.basis.lumped_areas(), 2)[use[slip]]
+    size = float(np.sqrt(np.sum(area * m ** 2)))
+    if not size > 0:
+        raise ValueError(f"the model at weight {lam:.5g} has no slip to recover")
+    at = np.ix_(use, use)
+    Q = _noise_normal(system, w, keep, lengths)[at]
+    data = D[at]
+    pull = data @ x[use] + system._Bt[use]
+    jitter = RANK_JITTER * np.trace(D) / system.P
+
+    def score(lam_k):
+        K = data + system.damping(lam_k)[at]
+        K.flat[:: use.size + 1] += jitter
+        inverse = cho_solve(cho_factor(K, lower=True), np.eye(use.size))
+        top = inverse[slip]
+        return dict(lam=float(lam_k), rank=float(np.sum(top * data[slip])),
+                    smoothing=float(np.sum(area * (top @ pull - m) ** 2)),
+                    noise=float(np.sum(area * np.sum((top @ Q) * top, axis=1))), fitted=float(np.sum(inverse * Q)))
+
+    lams = float(lam) * CV_STEP ** np.arange(-CHECK_STEPS, CHECK_STEPS + 1.0)
+    rows = [score(v) for v in lams]
+    # the noise left in the residuals: the fit has already taken `fitted` rows' worth of it
+    n_rows = int(keep.sum())
+    s2 = float(np.sum((w * system.residual(x))[keep] ** 2)) / max(n_rows - rows[CHECK_STEPS]["fitted"], 0.05 * n_rows)
+    error = lambda r: float(np.sqrt(r["smoothing"] + s2 * r["noise"]) / size)  # noqa: E731
+    errors = np.array([error(r) for r in rows])
+    j = int(np.argmin(errors))
+    edge = j in (0, len(rows) - 1)
+    if not edge:
+        rows.append(score(_vertex(lams, errors, j)[0]))
+    table = pd.DataFrame([dict(lam=r["lam"], rank=r["rank"], error=error(r), smoothing=np.sqrt(r["smoothing"]) / size,
+                               noise=np.sqrt(s2 * r["noise"]) / size) for r in rows])
+    best, chosen = table.iloc[int(np.argmin(table.error))], table.iloc[CHECK_STEPS]
+    return RecoveryCheck(lam=float(best.lam), rank=float(best["rank"]), chosen_lam=float(lam),
+                         chosen_rank=float(chosen["rank"]), error=float(best.error), chosen_error=float(chosen.error),
+                         noise_level=float(np.sqrt(s2)), edge=edge,
+                         table=table.sort_values("lam").reset_index(drop=True))

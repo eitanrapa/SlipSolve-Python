@@ -158,6 +158,54 @@ print(choice.rank, choice.bands)
 Stage `E` repeats the cross-validation on the final mesh and samples, and reports
 whether the rank chosen on mesh B lies inside the final mesh's 1% band.
 
+### A second opinion
+
+A cross-validation curve can be nearly flat, and then its minimum moves a long way when
+the slabs do. So beside each one the run reports a recovery check
+([`recovery_check`](../api/production.md#slipsolve.selection.recovery_check)). It takes the
+chosen model as the true slip, seen by the same data with the same noise, and finds the
+weight that would recover that model best. More smoothing distorts it more and lets less
+noise through, and the check finds where the two together are smallest. It needs no folds
+and takes seconds.
+
+The check changes nothing: the run keeps the cross-validation's rank. The log gives the
+rank the check prefers, with the moment and the peak slip there, and `stages.json` keeps
+them under `recovery` in stages `C` and `E` (and `X`).
+
+```python
+from slipsolve.selection import recovery_check
+
+check = recovery_check(system, choice.lam, lengths={"S1_asc": 12e3, "S1_dsc": 9e3})
+print(choice.rank, check.rank)
+print(check.table)          # every weight tried: the distortion, the noise and their sum
+
+# on a run finished before it was reported
+meshes, obs, lam, rank, _ = run.load("final.pkl")
+inversion, system = run.system(meshes, obs)
+print(run.second_opinion(inversion, system, lam))
+```
+
+- **How to read it.** A check that prefers a clearly different rank, with different slip
+  there, says the data do not settle the smoothing. Agreement says less: the check starts
+  from the chosen model, so on a flat curve it can agree with each of several quite
+  different choices. To see whether the choice matters, compare the slip at both ends of
+  the 1% bands.
+- **What it is worth.** In recovery tests with known slip on thirty fault and data
+  layouts, the cross-validated weight left 8% more slip error than the best possible
+  weight with the noise as assumed, and 18% more with the fault slightly misplaced. The
+  check's weight left 6% and 15% more. Even the best weight left 40 to 55% error, because
+  the data cannot see the detail.
+- **What it cannot do.** It refines a reasonable choice and does not rescue a poor one,
+  since a model that is too smooth or too rough is then the truth it aims at. Its `error`
+  is not the model's error either: in those tests the true error was at least twice as large.
+- **The noise's correlation length** matters, because noise that neighbours share is not
+  averaged away. `Recipe.noise_length` sets it per kind (10 km for phase, 2.5 km for
+  offsets), and points are independent. A typical value is enough: measuring each track's
+  own did no better in the tests, and half or twice it changed little.
+
+The idea is the plug-in choice of density estimation, where cross-validation was also
+found to be too variable (Jones, Marron & Sheather 1996).
+
 ## Sheets that meet, and per-sheet bounds
 
 A sheet can end where it meets another one, as an antithetic fault does against the main

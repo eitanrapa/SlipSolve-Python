@@ -13,6 +13,9 @@ it stopped:
 | `E` | cross-validate on the final mesh: is the rank inside its 1% band? |
 | `report` | `model.slip.zip` and `summary.json` |
 
+Beside each cross-validation the run reports a recovery check
+(`slipsolve.selection.recovery_check`), a second opinion that changes nothing.
+
 What a run needs is described, not coded:
 
 - `Sheet`: one fault sheet from a trace, a dip (or a dip that varies with depth and
@@ -65,7 +68,7 @@ from .predict import _fill_nearest
 from .regularize import slip_bounds
 from .sampling import Observations, _frame_axes
 from .sampling import frame_looks as _rotate_looks
-from .selection import CV_RANKS, RANK_JITTER, GridEdge, NormalSystem, choose_rank, slab_folds
+from .selection import CV_RANKS, RANK_JITTER, GridEdge, NormalSystem, choose_rank, recovery_check, slab_folds
 from .trace import _smoothed_normals
 
 #: The stages `Production.run` knows, in order.
@@ -124,6 +127,8 @@ class Recipe:
         cv_ranks: The ranks the cross-validation spans.
         slab_span: `"data"`: the slabs divide the extent of the series' samples, and
             point data join the end slabs; `"all"`: every row's extent.
+        noise_length: The correlation length of a series' noise that the recovery check
+            assumes, per kind, m. A typical value is enough: half or twice it changes little.
         solve: Keywords for `SlipInversion.solve` (and `NormalSystem`): ratios, edges,
             polarity and bounds.
         workers: Processes for the Green's functions and the surface field.
@@ -155,6 +160,7 @@ class Recipe:
     shifts: int = 4
     cv_ranks: tuple = CV_RANKS
     slab_span: str = "data"
+    noise_length: dict = field(default_factory=lambda: {"phase": 10e3, "offset": 2.5e3})
     solve: dict = field(default_factory=lambda: dict(
         ss_ratio=1.0, ds_ratio=3.0, boundary_ratio=3e3, sides=("bottom", "left", "right"), polarity=None,
         strike=(-20.0, 20.0), dip=(-15.0, 15.0)))
@@ -163,6 +169,8 @@ class Recipe:
     def __post_init__(self):
         if self.sigma not in ("far", "whole"):
             raise ValueError(f"sigma={self.sigma!r}: one of 'far', 'whole'")
+        if set(self.noise_length) != {"phase", "offset"}:
+            raise ValueError(f"noise_length={self.noise_length!r}: give a length for 'phase' and for 'offset'")
         if self.slab_span not in ("data", "all"):
             raise ValueError(f"slab_span={self.slab_span!r}: one of 'data', 'all'")
         base = Recipe.__dataclass_fields__["solve"].default_factory()
@@ -1195,6 +1203,16 @@ class Production:
                          else (0.5 * ranks[0], ranks[1]))
                 self.log(f"  CV minimum on the grid edge (rank {edge.rank:.1f}); ranks widened to {ranks}")
 
+    def second_opinion(self, inv, system, lam):
+        """`recovery_check` of the model at weight `lam`, with the moment and the peak slip at the weight it prefers."""
+        lengths = {t: self.recipe.noise_length[self.series[t].kind] for t in inv.obs.tracks if t in self.series}
+        check = recovery_check(system, lam, lengths)
+        other = self.solve(inv, check.lam)
+        mw, peak = self.moments(other)["total"], float(other.max_slip)
+        self.log(f"  recovery check: the model at rank {check.chosen_rank:.1f} would be recovered best at rank "
+                 f"{check.rank:.1f}{' or beyond' if check.edge else ''}; there Mw {mw:.3f}, peak {peak:.2f} m")
+        return dict(check.to_dict(), Mw=mw, peak=peak)
+
     # -- checkpoints -----------------------------------------------------------------------------------------------
     def _save(self, name, meshes, obs, lam, rank, extra=None):
         extra = dict(extra or {})
@@ -1327,6 +1345,7 @@ class Production:
                 (self.out / "cv_C.json").write_text(json.dumps(choice.to_dict(), indent=1, default=float))
                 keep("C", self.summary(self.solve(inv, choice.lam), system, choice.lam, f"C (rank {choice.rank:.2f})"))
                 self._save("C.pkl", meshes, obs, choice.lam, choice.rank)
+                keep("C", dict(record["C"], recovery=self.second_opinion(inv, system, choice.lam)))
 
             if "D" in stages and not self._current("final.pkl"):
                 meshes, obs, _, rank, _ = self._load_current("C.pkl")
@@ -1356,6 +1375,7 @@ class Production:
                          "band" + ("s " if len(choice.bands) > 1 else " ")
                          + ", ".join(f"{lo:.1f}-{hi:.1f}" for lo, hi in choice.bands))
                 keep("E", dict(rank=rank, cv_rank=choice.rank, bands=choice.bands, inside=bool(inside), final=final))
+                keep("E", dict(record["E"], recovery=self.second_opinion(inv, system, lam)))
 
             if "X" in stages and self.correction is not None and final is not None and not current("X"):
                 meshes, obs, lam, rank, _ = self._load_current("final.pkl")
@@ -1374,6 +1394,7 @@ class Production:
                          + f" (its own rank {choice.rank:.2f})")
                 keep("X", dict(lam=lam_x, rank=rank, Mw=s.get("Mw"), cv_rank=choice.rank, bands=choice.bands,
                                inside=bool(inside), final=final))
+                keep("X", dict(record["X"], recovery=self.second_opinion(inv, system, lam_x)))
 
             if "report" in stages and final is not None:
                 meshes, obs, lam, rank, extra = self._load_current("final.pkl")

@@ -74,6 +74,23 @@ def test_every_stage_runs_and_writes_its_outputs(planted):
     assert summary["recipe"]["folds"] == 6 and summary["sheets"][0]["name"] == "main"
 
 
+def test_the_recovery_check_is_reported_and_changes_nothing(planted):
+    """Stages C and E record it with the model at its rank; the run's rank stays the cross-validation's."""
+    run, _, _, out = planted
+    record = json.loads((out / "stages.json").read_text())
+    choice = json.loads((out / "cv_C.json").read_text())
+    assert record["C"]["lam"] == choice["lam"]
+    assert record["D"]["rank"] == pytest.approx(choice["rank"], rel=1e-3)
+    for stage, model in (("C", record["C"]), ("E", record["D"])):
+        check = record[stage]["recovery"]
+        assert check["chosen_lam"] == pytest.approx(model["lam"], rel=1e-12)
+        assert check["chosen_rank"] == pytest.approx(model["rank"], rel=1e-6)
+        assert check["error"] <= check["chosen_error"]
+        assert check["Mw"] == pytest.approx(model["Mw"]["total"], abs=0.1) and check["peak"] > 0.5
+    assert (out / "run.log").read_text().count("recovery check") == 2
+    assert json.loads((out / "summary.json").read_text())["recipe"]["noise_length"] == run.recipe.noise_length
+
+
 def test_the_moment_and_the_sense_of_slip_come_back(planted):
     _, model, mw_truth, out = planted
     summary = json.loads((out / "summary.json").read_text())
@@ -98,6 +115,8 @@ def test_bad_inputs_are_refused(planted):
         run.run(stages=("A", "Z"))
     with pytest.raises(ValueError, match="sigma"):
         Recipe(sigma="median")
+    with pytest.raises(ValueError, match="noise_length"):
+        Recipe(noise_length={"phase": 8e3})
     with pytest.raises(ValueError, match="kind"):
         DataSeries("x", None, kind="gnss")
     with pytest.raises(ValueError, match="first="):
