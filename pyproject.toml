@@ -18,10 +18,10 @@ keywords = ["insar", "geodesy", "earthquake", "slip inversion", "dislocation"]
 dependencies = [
     "numpy>=1.25",
     "scipy",
-    # 2025.6.1 is the oldest xarray that passes the tests with zarr 3 (2025.1.2 cannot read its stores).
-    "xarray>=2025.6.1",
-    # SlipModel.save and the resample cache write Zarr; the code runs on zarr 2 and 3. xarray 2026.9 dropped zarr 2, so
-    # an environment that another package holds to zarr 2 (nisar_tools does) needs an older xarray.
+    # 2025.6.1 is the oldest xarray that passes the tests with zarr 3 (2025.1.2 cannot read its stores). 2026.9 dropped
+    # zarr 2, which nisar_tools needs beside this package.
+    "xarray>=2025.6.1,<2026.9",
+    # SlipModel.save and the resample cache write Zarr; the code runs on zarr 2 and 3.
     "zarr>=2.18",
     # _geo.read_grd opens GMT 6 .grd files (HDF5-backed NetCDF-4) through h5py.
     "h5py",
