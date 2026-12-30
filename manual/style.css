@@ -1,0 +1,32 @@
+/* The look of docs/SlipSolve-manual.pdf. */
+@page {
+  size: letter;
+  margin: 0.85in 0.95in 0.9in 0.95in;
+  @bottom-right { content: counter(page) " / " counter(pages); font: 8pt "Source Sans 3", Helvetica, sans-serif; color: #8a8a85; }
+}
+html { font: 10.4pt/1.5 "Source Sans 3", Helvetica, Arial, sans-serif; color: #1f1f1d; }
+body { margin: 0; }
+h1, h2, h3 { font-family: "Source Serif 4", Georgia, serif; font-weight: 400; line-height: 1.2; break-after: avoid; }
+h1 { font-size: 24pt; margin: 0 0 4pt; }
+h2 { font-size: 16.5pt; margin: 25pt 0 7pt; }
+h3 { font-family: inherit; font-size: 11.6pt; font-weight: 600; margin: 15pt 0 5pt; }
+p, ul, ol { margin: 0 0 7.5pt; orphans: 2; widows: 2; }
+ul, ol { padding-left: 15pt; }
+li { margin-bottom: 3pt; }
+.byline { color: #6b6b66; margin-bottom: 14pt; }
+a { color: #2858a5; }
+code { font: 0.86em "Source Code Pro", Menlo, monospace; background: #f1f1ee; border-radius: 3pt; padding: 0.6pt 2.4pt; }
+pre { font: 8.15pt/1.45 "Source Code Pro", Menlo, monospace; background: #f7f7f4; border-radius: 6pt; padding: 7.5pt 9pt;
+      margin: 0 0 9pt; white-space: pre; }
+pre code { font: inherit; background: none; padding: 0; }
+pre.short { break-inside: avoid; }
+pre.output { white-space: pre-wrap; }
+table { width: 100%; border-collapse: collapse; margin: 4pt 0 11pt; font-size: 9.4pt; line-height: 1.38; }
+th { font-weight: 400; text-align: left; color: #5c5c58; background: #f1f1ee; }
+th, td { border: 0.5pt solid #dededa; padding: 4pt 6.5pt; vertical-align: top; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+figure { margin: 9pt 0 12pt; text-align: center; break-inside: avoid; }
+figure img { max-width: 100%; max-height: 6.6in; }
+figure.narrow img { max-width: 74%; }
+figcaption { text-align: left; color: #6b6b66; font-size: 8.8pt; line-height: 1.4; margin-top: 4pt; }

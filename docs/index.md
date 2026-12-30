@@ -83,6 +83,8 @@ LOS grids, offsets, GNSS ──> Observations ┘
 
 ## Where to go next
 
+- The [user manual](SlipSolve-manual.pdf) (PDF): installation, the automatic workflow and each step
+  of an inversion, with scripts to run on synthetic grids.
 - [Installation](installation.md)
 - [Getting started](getting-started.md): a complete synthetic inversion that runs in
   under a minute.

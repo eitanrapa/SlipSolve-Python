@@ -2,7 +2,8 @@
 
 To run the whole inversion from the data alone, on synthetic data or your own, start with
 [`full_inversion`](full_inversion/); [`synthetic_geometry`](synthetic_geometry/) shows the trace and curved dip steps
-by themselves. Neither downloads anything.
+by themselves. Neither downloads anything. [`manual`](manual/) holds the scripts of the
+[user manual](../docs/SlipSolve-manual.pdf), and `make_data.py`, which writes their synthetic grids.
 
 Three earthquakes solved end to end from public data with slipsolve's production recipe (`slipsolve.production`):
 the slip models shown at <https://eitanrapa.github.io/research/slip-models/>. Each folder downloads its own data,

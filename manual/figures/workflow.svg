@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 402" font-family="Source Sans 3, Helvetica, Arial, sans-serif" text-anchor="middle">
+  <g fill="none" stroke="#b9b9b2" stroke-width="1.3">
+    <path d="M340 66V112M340 88H108V112M340 88H572V112"/>
+    <path d="M108 182V206H266V228M340 182V228M572 182V206H414V228M340 298V328"/>
+  </g>
+  <g fill="#b9b9b2">
+    <path d="M104 106h8l-4 7zM336 106h8l-4 7zM568 106h8l-4 7zM262 222h8l-4 7zM336 222h8l-4 7zM410 222h8l-4 7zM336 322h8l-4 7z"/>
+  </g>
+  <g fill="#ffffff" stroke="#c9c9c3" stroke-width="1.2">
+    <rect x="236" y="4" width="208" height="62" rx="7"/>
+    <rect x="4" y="113" width="208" height="69" rx="7"/>
+    <rect x="236" y="113" width="208" height="69" rx="7"/>
+    <rect x="468" y="113" width="208" height="69" rx="7"/>
+    <rect x="170" y="229" width="340" height="69" rx="7"/>
+    <rect x="236" y="329" width="208" height="62" rx="7" fill="#e6eefa" stroke="#4a7bc8" stroke-width="1.6"/>
+  </g>
+  <g font-size="13.5" font-weight="600" fill="#1f1f1d">
+    <text x="340" y="30">Displacements</text>
+    <text x="108" y="135">You give a trace</text>
+    <text x="340" y="135">The data show a step</text>
+    <text x="572" y="135">No step: a buried source</text>
+    <text x="340" y="251">GeometryInversion</text>
+    <text x="340" y="355">SlipModel</text>
+  </g>
+  <g font-size="12" fill="#6b6b66">
+    <text x="340" y="49">InSAR, pixel offsets, GNSS</text>
+    <text x="108" y="153">refine_trace moves it</text><text x="108" y="169">onto the step in the data</text>
+    <text x="340" y="153">find_traces draws</text><text x="340" y="169">the trace along it</text>
+    <text x="572" y="153">RectangleInversion samples</text><text x="572" y="169">one rectangle (Bayesian)</text>
+    <text x="340" y="269">fault shape, curved only if the data require it;</text><text x="340" y="285">distributed slip and/or opening on it</text>
+    <text x="340" y="374">text files, grids and plots</text>
+    <text x="187" y="201">trace</text><text x="493" y="201">trace and priors</text>
+  </g>
+</svg>
