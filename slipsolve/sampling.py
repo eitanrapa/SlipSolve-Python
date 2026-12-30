@@ -26,6 +26,10 @@ import xarray as xr
 
 from ._geo import open_stage
 
+#: A sample whose cell is nearer to the source than this many cell sizes is modelled with sixteen points over the
+#: cell; nearer than the second, with four; farther, with one at its centre.
+QUADRATURE_DISTANCES = (1.0, 3.0)
+
 
 class Observations:
     """Downsampled line-of-sight samples with their look vectors and weights.
@@ -33,8 +37,10 @@ class Observations:
     Wraps an `xarray.Dataset` on a single `obs` dimension carrying
     `x`, `y` (local frame metres), `los` (metres, positive toward the
     sensor), `look_e`/`look_n`/`look_u` (target->sensor unit vector),
-    `std` (the within-cell scatter), `weight` and `track`; and `region`
-    when the track was sampled with `regions=` (see `from_los`).
+    `std` (the within-cell scatter), `weight` and `track`; `region`
+    when the track was sampled with `regions=` (see `from_los`); and
+    `quad_x`/`quad_y`/`quad_w` (obs, quad), the points at which a model
+    predicts a raster cell's average (see `cell_points`).
 
     Attributes
     ----------
@@ -52,7 +58,7 @@ class Observations:
     def from_los(cls, los_stack, pair=0, name="track", frame=None, trace=None,
                  rms_min=0.005, width_min=1000.0, width_max=20000.0,
                  min_valid_fraction=0.5, exclude_within=0.0, stat="mean",
-                 field=None, refine_within=0.0, regions=None, elevation=None, datum=0.0):
+                 field=None, refine_within=0.0, regions=None, elevation=None, datum=0.0, quadrature=True):
         """Quadtree-downsample one pair of a gridded LOS product.
 
         `rms_min` is the within-cell standard deviation (metres) below which a
@@ -110,6 +116,13 @@ class Observations:
         ignoring pixels where it is not finite, and each sample records its height above `datum`, the elevation the
         model's free surface stands for, in `elevation`. The Green's functions then put each sample's free surface at
         that height (`slipsolve.inversion.assemble_design`).
+
+        **Cell averages.** A sample is the average of its cell, and near the source a model's value at the centre is
+        not the average of its values over the cell: fitting it as if it were leaves a systematic misfit that a fault
+        geometry can absorb as false curvature. With `quadrature` (the default, for `stat="mean"`), each sample also
+        records points that reproduce the cell's valid pixels' mean and second moments (four for the cell, and four
+        for each of its quarters), and the inversions average the model over them near the source
+        (`cell_points`).
         """
         if stat not in ("mean", "median"):
             raise ValueError("stat must be 'mean' or 'median'")
@@ -201,7 +214,7 @@ class Observations:
                 raise ValueError(f"elevation has shape {dem.shape}, but the stack's grid is {los.shape}")
         rows = _reduce_cells(cells, los, look, valid, x_native, y_native, stat,
                              regions=region_map, min_valid_fraction=min_valid_fraction, elevation=dem,
-                             pixel=(dx, dy))
+                             pixel=(dx, dy), quadrature=quadrature and stat == "mean")
 
         # Native grid metres -> the shared local frame. Averaging in the native
         # projection and transforming once is exact to well under a metre over a
@@ -231,6 +244,11 @@ class Observations:
                 "track": ("obs", np.full(int(keep.sum()), name, dtype=object)),
             }
         )
+        if "quad_w" in rows:
+            qx, qy = _to_frame(rows["quad_x"][keep].ravel(), rows["quad_y"][keep].ravel(), frame, epsg)
+            out["quad_x"] = (("obs", "quad"), np.reshape(qx, (-1, _QUADRATURE)))
+            out["quad_y"] = (("obs", "quad"), np.reshape(qy, (-1, _QUADRATURE)))
+            out["quad_w"] = (("obs", "quad"), rows["quad_w"][keep])
         if region_map is not None:
             out["region"] = ("obs", rows["region"][keep].astype(np.int64))
         if dem is not None:
@@ -398,6 +416,14 @@ class Observations:
             for p in parts:
                 if "region" not in p:
                     p["region"] = ("obs", np.zeros(p.sizes["obs"], dtype=np.int64))
+        # A sample without quadrature (a station, or `quadrature=False`) is modelled at its one position.
+        if any("quad_w" in p for p in parts):
+            weights_of_one = np.concatenate([np.full(4, 0.25), np.full(_QUADRATURE - 4, 1.0 / (_QUADRATURE - 4))])
+            for p in parts:
+                if "quad_w" not in p:
+                    for name in ("x", "y"):
+                        p[f"quad_{name}"] = (("obs", "quad"), np.repeat(p[name].values[:, None], _QUADRATURE, axis=1))
+                    p["quad_w"] = (("obs", "quad"), np.tile(weights_of_one, (p.sizes["obs"], 1)))
 
         out = xr.concat(parts, dim="obs", combine_attrs="drop_conflicts")
         out.attrs["frame"] = frame
@@ -587,6 +613,86 @@ def _frame_for(ds):
     return LocalFrame(float(lon), float(lat))
 
 
+#: Quadrature points stored per sample: four for the cell, then four for each of its quarters.
+_QUADRATURE = 20
+
+
+class CellPoints:
+    """Where a model is evaluated to predict cell averages: the prediction of sample `i` is the weighted sum of the
+    model's values at its points, which lie together in `x`, `y`.
+
+    Attributes:
+        x, y: The points, local metres.
+        weight: Their weights, which sum to one for each sample.
+        rows: The sample each point belongs to.
+    """
+
+    def __init__(self, x, y, weight, counts):
+        self.x, self.y, self.weight = x, y, weight
+        self.rows = np.repeat(np.arange(counts.size), counts)
+        self.starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.intp)
+
+    def average(self, values, axis=0):
+        """Predictions from `values` at the points: `axis` runs over points in, and over samples out."""
+        shape = [1] * np.ndim(values)
+        shape[axis] = -1
+        return np.add.reduceat(values * self.weight.reshape(shape), self.starts, axis=axis)
+
+
+def cell_points(ds, distance):
+    """The `CellPoints` for the samples of `ds`, given each sample's `distance` (m) from where the source comes
+    closest to it (`QUADRATURE_DISTANCES`). `None` if one point per sample will do: no quadrature is recorded, or
+    every sample is far enough."""
+    if "quad_w" not in ds:
+        return None
+    size = np.asarray(ds["cell_size"].values, dtype=float)
+    near, far = QUADRATURE_DISTANCES
+    level = np.where(distance < near * size, 2, np.where(distance < far * size, 1, 0))
+    if not level.any():
+        return None
+    counts = np.array([1, 4, _QUADRATURE - 4])[level]
+    first = np.array([0, 1, 5])[level]                        # columns: the centre, then the stored points
+    rows = np.repeat(np.arange(size.size), counts)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    column = first[rows] + np.arange(rows.size) - starts[rows]
+    x, y = (np.column_stack([ds[name].values, ds[f"quad_{name}"].values])[rows, column] for name in ("x", "y"))
+    weight = np.column_stack([np.ones(size.size), ds["quad_w"].values])[rows, column]
+    return CellPoints(x, y, weight, counts)
+
+
+def _sigma_points(x, y):
+    """Four points whose mean and second moments, weighted equally, are those of the points `(x, y)`: two-point Gauss
+    quadrature along each principal axis of a cell's pixels."""
+    cx, cy = x.mean(), y.mean()
+    u, v = x - cx, y - cy
+    sxx, syy, sxy = np.mean(u * u), np.mean(v * v), np.mean(u * v)
+    half, difference = 0.5 * (sxx + syy), 0.5 * (sxx - syy)
+    root = np.hypot(difference, sxy)
+    angle = 0.5 * np.arctan2(sxy, difference)
+    long, short = np.sqrt(max(half + root, 0.0)), np.sqrt(max(half - root, 0.0))
+    a, b = long * np.array([np.cos(angle), np.sin(angle)]), short * np.array([-np.sin(angle), np.cos(angle)])
+    first, second = np.array([-1.0, -1.0, 1.0, 1.0]), np.array([-1.0, 1.0, -1.0, 1.0])
+    return cx + first * a[0] + second * b[0], cy + first * a[1] + second * b[1]
+
+
+def _cell_quadrature(x, y, row, col, rows, cols):
+    """`(x, y, weight)`, `(_QUADRATURE,)` each, for the pixels at `(x, y)`, at `(row, col)` of a `rows` x `cols`
+    cell."""
+    px, py, w = np.empty(_QUADRATURE), np.empty(_QUADRATURE), np.empty(_QUADRATURE)
+    px[:4], py[:4] = _sigma_points(x, y)
+    w[:4] = 0.25
+    quarter = 2 * (2 * row >= rows) + (2 * col >= cols)
+    for q in range(4):
+        at = slice(4 + 4 * q, 8 + 4 * q)
+        inside = quarter == q
+        if inside.any():
+            px[at], py[at] = _sigma_points(x[inside], y[inside])
+            w[at] = 0.25 * inside.mean()
+        else:
+            px[at], py[at], w[at] = x.mean(), y.mean(), 0.0
+    return px, py, w
+
+
 def _region_map(regions, valid):
     """`regions` as an integer label map on the stack's grid, or `None`."""
     if regions is None:
@@ -696,7 +802,7 @@ def _quadtree_cells(values, valid, rms_min, min_rows, min_cols,
 
 
 def _reduce_cells(cells, los, look, valid, x_native, y_native, stat, regions=None,
-                  min_valid_fraction=0.0, elevation=None, pixel=None):
+                  min_valid_fraction=0.0, elevation=None, pixel=None, quadrature=False):
     """Collapse each surviving cell to one sample.
 
     Every quantity is averaged over the same valid pixels: the cell is an
@@ -713,6 +819,9 @@ def _reduce_cells(cells, los, look, valid, x_native, y_native, stat, regions=Non
            ("x", "y", "los", "look_e", "look_n", "look_u", "std", "cell_size",
             "count")}
     out["keep"] = np.ones(n, dtype=bool)
+    if quadrature:
+        for k in ("quad_x", "quad_y", "quad_w"):
+            out[k] = np.empty((n, _QUADRATURE))
     if regions is not None:
         out["region"] = np.zeros(n, dtype=np.int64)
     if elevation is not None:
@@ -744,6 +853,9 @@ def _reduce_cells(cells, los, look, valid, x_native, y_native, stat, regions=Non
         rr, cc = np.nonzero(m)
         out["x"][i] = x_native[c0:c1][cc].mean()
         out["y"][i] = y_native[r0:r1][rr].mean()
+        if quadrature:
+            out["quad_x"][i], out["quad_y"][i], out["quad_w"][i] = _cell_quadrature(
+                x_native[c0:c1][cc], y_native[r0:r1][rr], rr, cc, r1 - r0, c1 - c0)
         for k, name in enumerate(("look_e", "look_n", "look_u")):
             out[name][i] = look[k, r0:r1, c0:c1][m].mean()
         if elevation is not None:

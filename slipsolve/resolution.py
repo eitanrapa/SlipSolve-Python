@@ -107,8 +107,15 @@ def weighted_design(inversion):
     return inversion.whiten(design)
 
 
+def _component_fields(inversion):
+    """The names of the slip components, in the order their columns come in the design matrix."""
+    from .inversion import _components
+
+    return ("strike_slip", "dip_slip", "opening")[:_components(inversion.basis)]
+
+
 def _normal_equations(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
-                      boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                      boundary_ratio=None, sides=("bottom", "left", "right"),
                       smooth_weighting="uniform"):
     """`(data, damping)` normal-equation blocks for the solve's own operator.
 
@@ -116,12 +123,12 @@ def _normal_equations(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
     design, scaled smoothing, boundary rows -- so the resolution describes the
     inversion being run rather than a tidier relative of it.
     """
-    from .inversion import regularization_blocks
+    from .inversion import regularization_blocks, shear_rows
     from .regularize import scale_smoothing
 
     smooth, boundary = regularization_blocks(inversion, ss_ratio, ds_ratio, boundary_ratio,
                                              sides, smooth_weighting)
-    smooth = scale_smoothing(smooth, smoothing)
+    smooth = scale_smoothing(smooth, smoothing, shear_rows(inversion, smooth))
 
     weighted = weighted_design(inversion)
 
@@ -146,7 +153,7 @@ def _factorized(inversion, smoothing, ss_ratio, ds_ratio, boundary_ratio, sides,
 
 
 def resolution_matrix(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
-                      boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                      boundary_ratio=None, sides=("bottom", "left", "right"),
                       smooth_weighting="uniform"):
     """The full model resolution matrix `R`, not just its diagonal.
 
@@ -166,7 +173,7 @@ def resolution_matrix(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
 
 
 def resolution_diagonal(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
-                        boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                        boundary_ratio=None, sides=("bottom", "left", "right"),
                         smooth_weighting="uniform"):
     """Per-parameter model resolution, the diagonal of `R`.
 
@@ -177,8 +184,9 @@ def resolution_diagonal(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
     `0` entirely from the regulariser.
 
     Returns an `xarray.Dataset` on the `basis` dimension with
-    `strike_slip`, `dip_slip` and their pointwise maximum `resolution`,
-    plus the ramp columns' diagonal in `attrs` where there are any.
+    `strike_slip`, `dip_slip` (and `opening`, when the inversion is tensile) and
+    their pointwise maximum `resolution`, plus the ramp columns' diagonal in
+    `attrs` where there are any.
 
     One dense Cholesky of a `(2 n_basis + n_ramp)` square matrix: seconds and a
     few hundred megabytes at a thousand nodes, which is why it is affordable once
@@ -189,12 +197,12 @@ def resolution_diagonal(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
     diagonal = np.diag(resolved).copy()
 
     n = inversion.basis.n_basis
-    strike, dip = diagonal[:n], diagonal[n:2 * n]
+    fields = _component_fields(inversion)
+    parts = [diagonal[k * n:(k + 1) * n] for k in range(len(fields))]
     out = xr.Dataset(
         {
-            "strike_slip": ("basis", strike),
-            "dip_slip": ("basis", dip),
-            "resolution": ("basis", np.maximum(strike, dip)),
+            **{name: ("basis", part) for name, part in zip(fields, parts)},
+            "resolution": ("basis", np.maximum.reduce(parts)),
         },
         coords={"basis": np.arange(n)},
     )
@@ -204,8 +212,8 @@ def resolution_diagonal(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
         # The effective number of parameters the data pays for. Falls with the
         # smoothing weight, which is the sanity check that this is a resolution
         # and not just a scaled column norm.
-        effective_rank=float(np.sum(diagonal[:2 * n])),
-        ramp_resolution=[float(v) for v in diagonal[2 * n:]],
+        effective_rank=float(np.sum(diagonal[:len(fields) * n])),
+        ramp_resolution=[float(v) for v in diagonal[len(fields) * n:]],
     )
     return out
 
@@ -400,11 +408,12 @@ def resolution_kernels(inversion, matrix):
     """
     matrix = np.asarray(matrix, dtype=float)
     n = inversion.basis.n_basis
-    expected = 2 * n + inversion.n_ramp
+    fields = _component_fields(inversion)
+    expected = len(fields) * n + inversion.n_ramp
     if matrix.shape != (expected, expected):
         raise ValueError(
             f"the matrix is {matrix.shape} but this inversion has {expected} "
-            f"parameters ({n} basis functions x 2 components + "
+            f"parameters ({n} basis functions x {len(fields)} components + "
             f"{inversion.n_ramp} ramp). Kernel positions come from the basis, so "
             "the matrix has to be the one this inversion produced."
         )
@@ -424,7 +433,8 @@ def resolution_kernels(inversion, matrix):
     same = labels[None, :] == labels[:, None]
 
     blocks = {}
-    for name, start in (("strike_slip", 0), ("dip_slip", n)):
+    for k, name in enumerate(fields):
+        start = k * n
         block = np.abs(matrix[start:start + n, start:start + n])
         mass = block.sum(axis=1)
         safe = np.maximum(mass, 1e-300)
@@ -448,22 +458,18 @@ def resolution_kernels(inversion, matrix):
             data[f"{name}_{field}"] = ("basis", blocks[name][field])
     # The worse-resolved component is the one that bounds what the mesh may
     # claim, so the summary fields take the wider kernel and the smaller share.
-    data["width_along"] = ("basis", np.maximum(
-        blocks["strike_slip"]["width_along"], blocks["dip_slip"]["width_along"]))
-    data["width_down"] = ("basis", np.maximum(
-        blocks["strike_slip"]["width_down"], blocks["dip_slip"]["width_down"]))
+    data["width_along"] = ("basis", np.maximum.reduce([blocks[c]["width_along"] for c in fields]))
+    data["width_down"] = ("basis", np.maximum.reduce([blocks[c]["width_down"] for c in fields]))
     # `fmax`, not `maximum`: a row that does not decay fits no width at all, and
     # one component failing must not erase the component that succeeded.
-    data["width_gaussian"] = ("basis", np.fmax(
-        blocks["strike_slip"]["width_gaussian"],
-        blocks["dip_slip"]["width_gaussian"]))
-    data["self_weight"] = ("basis", np.minimum(
-        blocks["strike_slip"]["self_weight"], blocks["dip_slip"]["self_weight"]))
+    data["width_gaussian"] = ("basis", np.fmax.reduce([blocks[c]["width_gaussian"] for c in fields]))
+    data["self_weight"] = ("basis", np.minimum.reduce([blocks[c]["self_weight"] for c in fields]))
     # Offsets are signed, so "worse" is the larger magnitude, not the larger value.
     for field in ("offset_along", "offset_down"):
-        a = blocks["strike_slip"][field]
-        b = blocks["dip_slip"][field]
-        data[field] = ("basis", np.where(np.abs(a) >= np.abs(b), a, b))
+        worst = blocks[fields[0]][field]
+        for c in fields[1:]:
+            worst = np.where(np.abs(worst) >= np.abs(blocks[c][field]), worst, blocks[c][field])
+        data[field] = ("basis", worst)
     data["s"] = ("basis", s)
     data["depth"] = ("basis", -z)
 
@@ -473,7 +479,7 @@ def resolution_kernels(inversion, matrix):
 
 
 def data_importance(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
-                    boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                    boundary_ratio=None, sides=("bottom", "left", "right"),
                     smooth_weighting="uniform"):
     """The data resolution matrix's diagonal, per observation.
 
@@ -517,7 +523,7 @@ _EPIC_LOG_RANGE = 40.0
 
 
 def epic_prior(inversion, sigma_target, ss_ratio=1.0, ds_ratio=3.0,
-               boundary_ratio=1.0, sides=("bottom", "left", "right"),
+               boundary_ratio=None, sides=("bottom", "left", "right"),
                max_iter=80, verbose=False):
     """Ortega-Culaciati et al. (2021)'s EPIC prior, as per-row smoothing weights.
 
@@ -528,7 +534,8 @@ def epic_prior(inversion, sigma_target, ss_ratio=1.0, ds_ratio=3.0,
         diag[(G' Cd^-1 G + H' Ch^-1 H)^-1]_ii = sigma_target^2
 
     or, with `sigma_target` a `(strike, dip)` pair, the same within each slip
-    component: strike-slip at the first, dip-slip at the second.
+    component: strike-slip at the first, dip-slip at the second. A tensile
+    inversion has three components and takes `(strike, dip, opening)`.
 
     -- a square nonlinear system in `diag(Ch)`, solved here by trust-region
     least squares (their Coleman & Li choice). The result is returned as weights
@@ -625,15 +632,17 @@ def epic_prior(inversion, sigma_target, ss_ratio=1.0, ds_ratio=3.0,
             "as posterior_covariance and SlipModel.chi_square."
         )
     targets = np.atleast_1d(np.asarray(sigma_target, dtype=float))
-    if targets.shape not in ((1,), (2,)):
+    n_components = len(_component_fields(inversion))
+    if targets.shape not in ((1,), (n_components,)):
         raise ValueError(
-            f"sigma_target is one standard deviation or a (strike, dip) pair, "
+            "sigma_target is one standard deviation or a "
+            f"{'(strike, dip, opening) triple' if n_components == 3 else '(strike, dip) pair'}, "
             f"got {sigma_target!r}"
         )
     if not np.all(targets > 0):
         raise ValueError(f"sigma_target must be positive, got {sigma_target!r}")
-    asked = (f"{targets[0]:.4g} m" if targets.size == 1
-             else f"(strike {targets[0]:.4g}, dip {targets[1]:.4g}) m")
+    asked = (f"{targets[0]:.4g} m" if targets.size == 1 else
+             "(" + ", ".join(f"{name} {value:.4g}" for name, value in zip(("strike", "dip", "opening"), targets)) + ") m")
 
     smooth, fixed = _epic_blocks(inversion, ss_ratio, ds_ratio, boundary_ratio,
                                  sides)
@@ -649,9 +658,9 @@ def epic_prior(inversion, sigma_target, ss_ratio=1.0, ds_ratio=3.0,
             "is no posterior variance left for epic_prior to equalise."
         )
     operator = operator[free]
-    dip = free >= inversion.basis.n_basis
-    component = np.where(dip, "dip-slip", "strike-slip")
-    target = np.where(dip, targets[-1], targets[0])
+    which = free // inversion.basis.n_basis
+    component = np.array(["strike-slip", "dip-slip", "opening"])[which]
+    target = targets[which] if targets.size > 1 else np.full(free.size, targets[0])
     wanted = np.log(target ** 2)
 
     # There is a ceiling on what can be asked for. `H' diag(a) H` is positive
@@ -715,11 +724,13 @@ def epic_prior(inversion, sigma_target, ss_ratio=1.0, ds_ratio=3.0,
             "max_iter, or ask for a sigma_target the data can support.",
             RuntimeWarning, stacklevel=2,
         )
-    # `solve` divides the operator by its own row count, so undo that here and
-    # the caller passes these straight through as `smoothing=`. The held rows
-    # stay at zero.
+    # `solve` divides the operator by its row count (its shear rows, when there
+    # is opening), so undo that here and the caller passes these straight through
+    # as `smoothing=`. The held rows stay at zero.
+    from .inversion import shear_rows
+
     weights = np.zeros(n_rows)
-    weights[free] = n_rows * np.sqrt(scale)
+    weights[free] = shear_rows(inversion, smooth) * np.sqrt(scale)
     return weights
 
 
@@ -738,14 +749,14 @@ def _epic_blocks(inversion, ss_ratio, ds_ratio, boundary_ratio, sides):
 
 
 def _epic_held(inversion, boundary_ratio, sides):
-    """Mask over the slip parameters of those the zero-slip rows hold, both components."""
-    from .inversion import _held_mask
+    """Mask over the slip parameters of those the zero-slip rows hold, every component."""
+    from .inversion import _held_mask, resolve_boundary_ratio
 
-    n = inversion.basis.n_basis
-    if not boundary_ratio * inversion.boundary_scale > 0:
-        return np.zeros(2 * n, dtype=bool)
+    components = len(_component_fields(inversion))
+    if not resolve_boundary_ratio(inversion, boundary_ratio) * inversion.boundary_scale > 0:
+        return np.zeros(components * inversion.basis.n_basis, dtype=bool)
     mask = _held_mask(inversion.basis, sides, getattr(inversion, "pinned", None))
-    return np.concatenate([mask, mask])
+    return np.tile(mask, components)
 
 
 def _epic_variances(operator, fixed, free, scale):
@@ -803,7 +814,7 @@ def _epic_start(operator, fixed, free, target, component, asked):
 
 
 def generalized_cross_validation(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
-                                 boundary_ratio=1.0,
+                                 boundary_ratio=None,
                                  sides=("bottom", "left", "right"),
                                  smooth_weighting="uniform"):
     """Craven & Wahba's GCV score at one smoothing weight, and what it is made of.
@@ -891,7 +902,7 @@ def generalized_cross_validation(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.
     # is the cheaper of the two here: one (n_param, n_param) solve against an
     # (n_param, n_obs) one.
     resolved = np.diag(cho_solve(chol, data))
-    n_slip = 2 * inversion.basis.n_basis
+    n_slip = inversion.n_slip
     # Two different traces, and confusing them shifts every rank comparison.
     # GCV's denominator must charge for *every* fitted parameter, ramp columns
     # included -- they are unregularised, so each costs very nearly a whole
@@ -1346,7 +1357,8 @@ def _warn_narrow_blocks(inversion, folds):
         return
     models = (covariance.values() if isinstance(covariance, dict)
               else [covariance])
-    longest = max(float(m.range_m) for m in models)
+    # white noise (no sill) has no correlation to outrun, whatever range the fit left it with
+    longest = max((float(m.range_m) for m in models if getattr(m, "sill", 1.0) > 0), default=0.0)
     if width < longest:
         warnings.warn(
             f"block width {width / 1e3:.0f} km is below the longest fitted "
@@ -1359,11 +1371,14 @@ def _warn_narrow_blocks(inversion, folds):
 
 
 def blocked_cv_curve(inversion, weights, n_folds=8, direction="auto",
-                     rank=True, folds=None, **solve_kwargs):
+                     rank=True, folds=None, stop_above=None, **solve_kwargs):
     """`blocked_cross_validation` over a sweep, plus where it minimises.
 
     `folds` is a fold map to use instead of `blocked_folds`' slabs, such as
-    `cell_folds`' on a network of blocks.
+    `cell_folds`' on a network of blocks. With `stop_above`, the sweep from the
+    largest weight down ends once the score has been more than that many times
+    the best for two weights running; the weights left get an infinite score. The
+    weakest are ill conditioned, and can take longer than all the others.
 
     Returns an `xarray.Dataset` on `smoothing` carrying `cv_rms`,
     `cv_rms_spread`, `cv_rms_worst`, `converged`, (with a covariance
@@ -1401,8 +1416,16 @@ def blocked_cv_curve(inversion, weights, n_folds=8, direction="auto",
     # Swept large to small for the reason `l_curve` gives: a smoother problem is
     # better conditioned and converges in fewer iterations, and the sweep's cost
     # is dominated by its roughest end.
-    rows = [_score_folds(inversion, problems, w, **solve_kwargs)
-            for w in weights[::-1]][::-1]
+    rows, best, above = [], np.inf, 0
+    for w in weights[::-1]:
+        if stop_above is not None and above >= 2:
+            rows.append({**dict.fromkeys(rows[-1], np.inf), "converged": False})
+            continue
+        rows.append(_score_folds(inversion, problems, w, **solve_kwargs))
+        score = float(rows[-1].get("cv_rms_profiled", rows[-1]["cv_rms"]))
+        best = min(best, score)
+        above = above + 1 if stop_above is not None and score > stop_above * best else 0
+    rows = rows[::-1]
 
     names = ["cv_rms", "cv_rms_spread", "cv_rms_worst"]
     if "cv_whitened_rms" in rows[0]:
@@ -1461,7 +1484,7 @@ def blocked_cv_curve(inversion, weights, n_folds=8, direction="auto",
 
 
 def resolution_report(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
-                      boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                      boundary_ratio=None, sides=("bottom", "left", "right"),
                       smooth_weighting="uniform"):
     """Model and data resolution together, with the discretisation verdict.
 
@@ -1509,10 +1532,12 @@ def resolution_report(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
     importance = np.einsum("ij,ij->j", projected, projected)
 
     n = inversion.basis.n_basis
+    fields = _component_fields(inversion)
+    parts = [diagonal[k * n:(k + 1) * n] for k in range(len(fields))]
     out = kernels.copy()
-    out["strike_slip"] = ("basis", diagonal[:n])
-    out["dip_slip"] = ("basis", diagonal[n:2 * n])
-    out["resolution"] = ("basis", np.maximum(diagonal[:n], diagonal[n:2 * n]))
+    for name, part in zip(fields, parts):
+        out[name] = ("basis", part)
+    out["resolution"] = ("basis", np.maximum.reduce(parts))
     out["importance"] = ("obs", importance)
 
     element = element_size(inversion.mesh)
@@ -1522,7 +1547,7 @@ def resolution_report(inversion, smoothing, ss_ratio=1.0, ds_ratio=3.0,
     out.attrs.update(
         smoothing=_smoothing_label(smoothing), basis=inversion.basis.name,
         n_ramp=int(inversion.n_ramp),
-        effective_rank=float(np.sum(diagonal[:2 * n])),
+        effective_rank=float(np.sum(diagonal[:len(fields) * n])),
         trace_model_resolution=trace_model,
         trace_data_resolution=trace_data,
         # trace(A M^-1 A') == trace(M^-1 A'A) identically, so a mismatch means
@@ -1566,8 +1591,9 @@ def bound_fraction(model, tolerance=1e-3):
     from .regularize import slip_bounds
 
     options = getattr(model, "options", None) or {}
+    tensile = getattr(model, "tensile", False)
     n = np.size(model.strike_slip)
-    x = np.ravel(np.asarray(model.x, dtype=float))[:2 * n]
+    x = np.ravel(np.asarray(model.x, dtype=float))[:(3 if tensile else 2) * n]
 
     def limits(pair):
         # one value, one per parameter, or one per parameter of one field of several
@@ -1575,7 +1601,8 @@ def bound_fraction(model, tolerance=1e-3):
                      for v in (np.ravel(np.asarray(edge, dtype=float)) for edge in pair))
 
     lo, hi = slip_bounds(n, limits(options.get("strike", (-10.0, 10.0))), limits(options.get("dip", (-10.0, 10.0))),
-                         options.get("polarity"))
+                         options.get("polarity"),
+                         opening=limits(options.get("opening", (-10.0, 10.0))) if tensile else None)
     free = lo < hi
     on = free & ((np.isfinite(lo) & np.isclose(x, lo, atol=tolerance))
                  | (np.isfinite(hi) & np.isclose(x, hi, atol=tolerance)))
@@ -1584,7 +1611,7 @@ def bound_fraction(model, tolerance=1e-3):
 
 def posterior_covariance(inversion, smoothing, kind="propagated", full=False,
                          model=None, noise=None, ss_ratio=1.0, ds_ratio=3.0,
-                         boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                         boundary_ratio=None, sides=("bottom", "left", "right"),
                          smooth_weighting="uniform"):
     """Parameter covariance of the damped solve. Returns sigma, or the full matrix.
 
@@ -1753,17 +1780,18 @@ def resolution_bias(matrix, model):
     """
     matrix = np.asarray(matrix, dtype=float)
     n = np.size(model.strike_slip)
-    slip = np.asarray(model.x, dtype=float)[:2 * n]
-    if matrix.shape[0] < 2 * n:
+    fields = ("strike_slip", "dip_slip") + (("opening",) if getattr(model, "tensile", False) else ())
+    total = len(fields) * n
+    slip = np.asarray(model.x, dtype=float)[:total]
+    if matrix.shape[0] < total:
         raise ValueError(
-            f"the matrix is {matrix.shape} but the model has {2 * n} slip "
+            f"the matrix is {matrix.shape} but the model has {total} slip "
             "parameters; pass the resolution matrix this inversion produced")
-    block = matrix[:2 * n, :2 * n]
+    block = matrix[:total, :total]
     pulled = block @ slip - slip
     norm = float(np.linalg.norm(slip))
     return {
-        "strike_slip": pulled[:n],
-        "dip_slip": pulled[n:2 * n],
+        **{name: pulled[k * n:(k + 1) * n] for k, name in enumerate(fields)},
         "relative": float(np.linalg.norm(pulled) / norm) if norm > 0 else 0.0,
     }
 
@@ -2319,15 +2347,17 @@ def resolution_gain(model, los_stack, resolution, frame=None, spacing=GAIN_SPACI
             "resolution_gain needs the model's engine, which SlipModel.load "
             "deliberately does not restore; rebuild the SlipInversion first"
         )
+    components = 3 if getattr(model, "tensile", False) else 2
     green = engine.los_matrix(mesh, px.ravel(), py.ravel(),
-                              look[0] * ones, look[1] * ones, look[2] * ones)
+                              look[0] * ones, look[1] * ones, look[2] * ones,
+                              **({"tensile": True} if components == 3 else {}))
 
     n = model.basis.n_basis
-    if green.shape[1] != 2 * n:
+    if green.shape[1] != components * n:
         projection = model.basis.projection()
-        green = np.hstack([green[:, :mesh.n_elements] @ projection,
-                           green[:, mesh.n_elements:] @ projection])
-    weight = np.concatenate([unresolved, unresolved]) ** float(exponent)
+        ne = mesh.n_elements
+        green = np.hstack([green[:, k * ne:(k + 1) * ne] @ projection for k in range(components)])
+    weight = np.tile(unresolved, components) ** float(exponent)
     gain = (green ** 2) @ weight
 
     interp = RegularGridInterpolator(

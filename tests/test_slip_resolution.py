@@ -933,9 +933,10 @@ def test_a_target_per_component_equalises_each_component(epic_setup):
     n = inversion.basis.n_basis
     free = ~R._epic_held(inversion, 1.0, _SIDES)
     dip = np.arange(2 * n) >= n
-    weights = R.epic_prior(inversion, (0.6, 0.45))
+    # Small enough to be reachable next to the edges, which the default for data with a noise model holds firmly.
+    weights = R.epic_prior(inversion, (0.2, 0.15))
     sd = R.posterior_covariance(inversion, weights, kind="posterior")[:2 * n]
-    for part, target in ((free & ~dip, 0.6), (free & dip, 0.45)):
+    for part, target in ((free & ~dip, 0.2), (free & dip, 0.15)):
         assert np.abs(sd[part] - target).max() / target <= R.EPIC_UNIFORMITY_TOLERANCE
     target = _epic_window(inversion)
     np.testing.assert_allclose(R.epic_prior(inversion, (target, target)),
@@ -1159,6 +1160,23 @@ def test_the_curve_turns_up_at_both_ends(setup):
     assert curve["cv_rms"].sel(smoothing=best) < curve["cv_rms"].values[-1]
     # Rank is the unit every other criterion here is quoted in.
     assert 0 < curve.attrs["best_rank"] < 2 * inversion.basis.n_basis
+
+
+def test_the_curve_can_stop_once_it_only_rises(setup, monkeypatch):
+    """The weakest weights are the slowest to solve, and say nothing once the score has risen well past its best."""
+    _, _, _, inversion = setup
+    weights = np.logspace(-5, 3, 9)
+    whole = R.blocked_cv_curve(inversion, weights, n_folds=4, rank=False)
+    tried = []
+    score = R._score_folds
+    monkeypatch.setattr(R, "_score_folds",
+                        lambda inv, problems, w, **kw: tried.append(w) or score(inv, problems, w, **kw))
+    stopped = R.blocked_cv_curve(inversion, weights, n_folds=4, rank=False, stop_above=1.02)
+    assert len(tried) < len(weights) and tried == sorted(tried, reverse=True)
+    left_out = ~np.isin(weights, tried)
+    assert np.all(np.isinf(stopped["cv_rms"].values[left_out])) and not stopped["converged"].values[left_out].any()
+    np.testing.assert_allclose(stopped["cv_rms"].values[~left_out], whole["cv_rms"].values[~left_out])
+    assert stopped.attrs["best_smoothing"] == whole.attrs["best_smoothing"]
 
 
 def test_a_fold_that_starves_a_tracks_ramp_is_refused(setup):

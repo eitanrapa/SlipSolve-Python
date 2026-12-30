@@ -104,7 +104,7 @@ from .basis import NodeBasis
 from .covariance import CovarianceModel, fit_reml, observation_covariance
 from .evidence import GeometryEvidence, smoothing_precision
 from .greens import HalfSpaceTDE
-from .inversion import DEFAULT_SHEAR_MODULUS, SlipModel, _boundary_rows, box_qp
+from .inversion import DEFAULT_SHEAR_MODULUS, NOISE_WEIGHT, SlipModel, _boundary_rows, box_qp
 from .layout import graded_layout
 from .mesh import FaultMesh, _arc_length, _depth_levels, _layout_attrs, _snap_vertical_columns
 from .regularize import (check_ramp_tracks, laplace_beltrami, ramp_columns, ramp_spec,
@@ -350,6 +350,9 @@ class DipSweep:
     followed by the intervals' ratios; anywhere a combination is taken, the dips
     alone mean the contrast's own ratios.
 
+    `boundary_ratio=None` is 1, or, for data weighted by one over their noise, a ratio large enough to hold the
+    edges, taken at the reference geometry (as `SlipInversion.solve` does).
+
     `normal_smoothing` (m) embeds the layout as `slipsolve.production.Sheet` does:
     each node is moved along the trace's left-hand normal smoothed along strike by a
     Gaussian of that standard deviation (0 for none), rather than along the trace's own
@@ -372,7 +375,7 @@ class DipSweep:
                  breaks=None, dips=DEFAULT_DIPS, max_depth=20e3, edge_length=3e3,
                  down_dip_levels=None, bias_w=1.0, depths=None, engine=None,
                  ramp="none", reference_dip=90.0, velocity_model=None, ss_ratio=1.0,
-                 ds_ratio=3.0, boundary_ratio=1.0, sides=("bottom", "left", "right"),
+                 ds_ratio=3.0, boundary_ratio=None, sides=("bottom", "left", "right"),
                  polarity=None, strike=(-10.0, 10.0), dip=(-10.0, 10.0),
                  contrast=None, ratios=None, frame_looks=False, knot_depth=None,
                  normal_smoothing=None, workers=1, cache=None):
@@ -444,6 +447,17 @@ class DipSweep:
         self.track = np.asarray(ds["track"].values).astype(str)
         check_ramp_tracks(self.ramp_kind, obs.tracks)
         self.ramp, self.ramp_labels = ramp_columns(obs, self.ramp_kind)
+
+        if boundary_ratio is None:
+            boundary_ratio = 1.0
+            if float(np.median(self.w)) >= NOISE_WEIGHT:
+                # rows in units of their noise, where a ratio of 1 holds nothing: as `inversion.resolve_boundary_ratio`
+                from .production import _cached_green
+
+                g, _ = _cached_green(self.reference, obs, self.engine, frame_looks=self.frame_looks,
+                                     cache=self.cache, pool=self._processes, workers=self.workers)
+                g = self.w[:, None] * g
+                boundary_ratio = 30.0 * float(np.sqrt(np.einsum("ij,ij->j", g, g).max()))
 
         self.options = dict(ss_ratio=float(ss_ratio), ds_ratio=float(ds_ratio),
                             boundary_ratio=float(boundary_ratio), sides=list(sides),
@@ -631,9 +645,10 @@ class DipSweep:
         """Segment `j`'s nodal Green's columns at geometry `dip`, `(n_obs, 2 n_j)`."""
         from .production import _cached_green
 
+        # cells are averaged by their distance to the whole fault, not to this segment, as a direct assembly does
         g, _ = _cached_green(self.segment_mesh(j, dip), self.obs, self.engine,
                              frame_looks=self.frame_looks, cache=self.cache, pool=self._processes,
-                             workers=self.workers)
+                             workers=self.workers, near=self._mesh(dip))
         return g
 
     def _processes(self):
@@ -691,8 +706,10 @@ class DipSweep:
         """The nodal Green's matrix of a combination, `(n_obs, 2 * n)`.
 
         For one geometry on every segment it is exactly the matrix
-        `SlipInversion` assembles on that mesh, and with a contrast, the
-        matrix a scaled-mode `slipsolve.bimaterial.Bimaterial` would.
+        `SlipInversion` assembles on that mesh, and with a contrast, the matrix a
+        scaled-mode `slipsolve.bimaterial.Bimaterial` would, but for samples whose
+        cells straddle the contrast trace: here the whole sample takes its centre's
+        side, there each averaging point takes its own.
         """
         combo = self._combination(dips)
         k = self.n_segments

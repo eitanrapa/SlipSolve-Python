@@ -14,6 +14,10 @@ which descends from [SlipSolve](https://github.com/ZeyuJin/geodetic_inversion) b
 Zeyu Jin. The distribution is called `slipsolve-python`; the import name is
 `slipsolve`. See [Relation to SlipSolve-Curve](slipsolve-curve.md).
 
+Yuri Fialko added the [automatic workflow](guide/automatic.md), the search for a fault's
+[trace and dip](guide/unknown-geometry.md) in the data, terrain as a boundary-element free
+surface, [opening](guide/opening.md), and the compiled and threaded kernels.
+
 ## The workflow
 
 ```text

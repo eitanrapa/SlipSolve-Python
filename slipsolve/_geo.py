@@ -3,8 +3,8 @@
 Copied from `nisar_tools` rather than imported, so that the package installs on
 its own: the rest of it works on points and meshes, is eager throughout and uses
 no dask, and a slip inversion should run on ALOS `.grd` files, a plain xarray
-Dataset, or anything else with the right variables, without pulling in h5py,
-snaphu or a NISAR-specific stack class.
+Dataset, or anything else with the right variables, without pulling in snaphu
+or a NISAR-specific stack class.
 
 Upstream, to diff against rather than re-derive (a fix there may belong here):
 
@@ -25,6 +25,18 @@ import xarray as xr
 # `project_to_latlon` raise `AttributeError: 'DataArray' object has no attribute
 # 'rio'`.
 import rioxarray  # noqa: F401
+
+
+def zarr_write_kwargs():
+    """`to_zarr` arguments that keep a store readable by both zarr 2 and zarr 3.
+
+    zarr 3 writes format 3 by default, which zarr 2 cannot read, so ask it for
+    format 2. zarr 2 writes nothing else, and the xarray releases that predate
+    zarr 3 do not accept the argument.
+    """
+    import zarr
+
+    return {"zarr_format": 2} if int(zarr.__version__.split(".")[0]) >= 3 else {}
 
 
 def as_crs(value):

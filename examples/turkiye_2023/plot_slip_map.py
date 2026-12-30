@@ -2,6 +2,8 @@
 
     python plot_slip_map.py runs/prod [zmax=26] [mesh=1] [out=slip_map.png] [title=...]
 
+Also draws the whole model in perspective, into out with "_3d" added to its name.
+
 zmax= hides the elements at and below that depth (a model cut there) and ends each panel at it. mesh=1
 draws the element edges on the slip panels, and on the map each sheet's bottom edge at zmax (where a dipping sheet sits
 at depth).
@@ -28,6 +30,7 @@ import matplotlib.tri as mtri  # noqa: E402
 import numpy as np  # noqa: E402
 
 from slipsolve import SlipModel  # noqa: E402
+from slipsolve.plot import plot_model_3d  # noqa: E402
 
 import geometry  # noqa: E402
 
@@ -216,6 +219,9 @@ def main():
     out = run / opts.get("out", "slip_map.png")
     fig.savefig(out, dpi=120, bbox_inches="tight")
     print(out)
+    view = out.with_name(f"{out.stem}_3d{out.suffix}")             # the whole model, zmax= or not
+    plot_model_3d(model)[0].savefig(view, dpi=120, bbox_inches="tight")
+    print(view)
 
 
 if __name__ == "__main__":

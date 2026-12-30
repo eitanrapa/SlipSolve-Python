@@ -439,6 +439,8 @@ def carrier_model(inversion, slip):
     from .inversion import SlipModel
 
     slip = np.asarray(slip, dtype=float)
+    if slip.size < inversion.n_slip:                    # a shear target on a tensile inversion: no opening
+        slip = np.concatenate([slip, np.zeros(inversion.n_slip - slip.size)])
     x = np.concatenate([slip, np.zeros(inversion.n_ramp)])
     return SlipModel(inversion, x, _CarrierResult(), 0.0, None, {"max_iter": 1})
 

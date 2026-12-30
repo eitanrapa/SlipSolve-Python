@@ -29,6 +29,44 @@ print(model.moment_magnitude)
 model.save("model.slip.zip")
 ```
 
+A dike or an opening crack is solved for with `SlipInversion(..., tensile=True)`. Where the trace or the fault's
+shape is not known well, the data can give them too: `refine_trace` puts the trace on the step in the rasters
+(`find_trace` and `find_traces` draw it there), and `GeometryInversion` finds how the dip varies along strike and with
+depth, adding curvature only as far as the data require it.
+
+`invert` does the whole job from the rasters alone. It draws the trace along the displacement discontinuity, or,
+if there is none, finds the best buried rectangle by a Bayesian inversion (`RectangleInversion`) and uses it as the
+prior for distributed slip and/or opening on a fault that is curved only if the data require it.
+
+```python
+from slipsolve import invert
+
+result = invert({"asc": asc, "desc": desc}, verbose=True)
+print(result.summary())
+result.model.save("model.slip.zip")
+```
+
+Faults and dikes whose geometry you know can be given as points on them; they are meshed, finely where the data resolve
+detail, and only the slip or opening is solved for. Several faults are solved for together, given by their surfaces, by
+their traces, or found in the data:
+
+```python
+result = invert(grids, surfaces="faults.txt")          # lon lat depth_km, a GMT segment for each
+result = invert(grids, [trace_a, trace_b])
+result = invert(grids, n_sources=2)
+```
+
+The same steps by hand, with a mapped trace:
+
+```python
+from slipsolve import GeometryInversion, Observations, refine_trace
+
+trace = refine_trace([asc, desc], trace).trace
+obs = Observations.from_los(asc, name="asc", trace=trace, frame=frame, exclude_within=1e3)
+fit = GeometryInversion(trace, obs, max_depth=18e3, ramp="linear").fit()
+print(fit.summary())
+```
+
 Two more modes rest on the same machinery: slip that changes with time from dated series
 (`slipsolve.temporal.TimeDependentInversion`, postseismic), and rigid blocks plus
 back-slip from velocities (`slipsolve.interseismic.InterseismicInversion`).
@@ -43,7 +81,16 @@ Main entry points:
 - Green's functions: `HalfSpaceTDE` (the default), `LayeredTDE` (a layered
   crust, from a `VelocityModel`), `HeterogeneousEngine` (3-D
   heterogeneity on a `VoxelModel`) and `Bimaterial` (blocks of different
-  rigidity either side of the fault).
+  rigidity either side of the fault). `TopographyTDE` takes a DEM as the free
+  surface (boundary elements).
+- Faults of given geometry, and several faults: `invert(surfaces=...)`, from
+  points (`PointSurface`, `read_surfaces`, `fit_surface`), and `JointResult`.
+- Unknown geometry: `invert` (all of the below, from the data alone),
+  `refine_trace`, `find_trace` and `find_traces` (the surface trace or traces,
+  from the displacement step), `RectangleInversion` (the posterior of one
+  rectangular dislocation, for a buried source) and `GeometryInversion` (the
+  dip field, from a non-linear search scored by the data's marginal
+  likelihood).
 - The solve: `SlipInversion` returns a `SlipModel`, which reports the fit and
   moment, forward-models, exports and saves.
 - Choosing and judging a model: `blocked_cv_curve` and `gcv_curve` (the
@@ -57,7 +104,8 @@ Conventions:
 - Displacement is **positive toward the sensor**, and the ENU look vector points
   from the target *to* the sensor, so the forward model is a plain dot product.
 - Coordinates are metres in one `LocalFrame`; depth is negative, with the free
-  surface at `z = 0`.
+  surface at `z = 0` (with a DEM and `TopographyTDE`, the ground itself, and
+  `z` is measured from a datum elevation).
 - Positive strike-slip is **left-lateral**: `FaultMesh` winds every element so
   that its normal is the trace's left-hand normal, which makes its strike
   direction, `cross(eZ, normal)`, minus the trace's tangent. A right-lateral
@@ -70,6 +118,7 @@ Conventions:
 
 from . import calibrate
 from ._geo import LosGrid, read_grd
+from .auto import AutoResult, invert
 from .basis import ElementBasis, NodeBasis
 from .bimaterial import Bimaterial, RigidityContrast
 from .covariance import (
@@ -92,8 +141,10 @@ from .diagnostics import (
     ramp_sweep,
     scene_report,
 )
+from .discontinuity import TraceFit, find_trace, find_traces, refine_trace
 from .evidence import GeometryEvidence, smoothing_precision
 from .frame import LocalFrame
+from .geometry import DipField, GeometryFit, GeometryInversion
 from .gnss import (StationSeries, common_mode, fit_trajectory, gnss_observations, gnss_series, noise_levels,
                    prepare_stations, read_midas, read_steps, read_tenv3, screen_velocities, trajectory_design,
                    velocity_observations)
@@ -102,6 +153,7 @@ from .heterogeneity import HeterogeneousEngine, VoxelModel
 from .interseismic import (EulerPole, InterseismicInversion, InterseismicModel, block_labels,
                            coupling_bounds, rotation_columns, side_labels, strain_from_coefficients)
 from .inversion import SlipInversion, SlipModel
+from .joint import Fault, JointResult
 from .layered_tde import LayeredTDE
 from .layout import MeshLayout, graded_layout, lloyd_layout, triangulate
 from .mesh import FaultMesh
@@ -136,12 +188,15 @@ from .resolution import (
 )
 from .production import CurvedSheet, DataSeries, Production, Recipe, Sheet
 from .readers import GnssTable, gnss_points, on_lattice, read_gnss_offsets, read_licsar, read_offsets
+from .rectangle import RectangleFit, RectangleInversion
 from .sampling import Observations
 from .selection import NormalSystem, RankChoice, choose_rank, heldout_residuals, slab_folds
+from .supplied import PointSurface, SurfaceGeometry, fit_surface, read_surfaces
 from .surface import FaultSurface, gridfit
 from .sweep import (BootstrapResult, DipSweep, ProfileBootstrap, ProfileFit, SweepResult,
                     dip_profile_offsets, geometry_key, segment_breaks)
 from .temporal import SlipSnapshot, TimeBasis, TimeDependentInversion, TimeDependentModel, TrackSeries
+from .topography import Topography, TopographyTDE
 from .trace import FaultSegment, FaultTrace, TraceSet
 from .tsurf import TSurf, read_tsurf
 from .uncertainty import Ensemble, checkerboard, monte_carlo, recovery, recovery_score, with_solution
@@ -149,6 +204,7 @@ from .wavenumber import RemainderTables
 
 __all__ = [
     "ARCSEC_10",
+    "AutoResult",
     "Bimaterial",
     "BootstrapResult",
     "CovarianceModel",
@@ -158,6 +214,7 @@ __all__ = [
     "ElementBasis",
     "Ensemble",
     "EulerPole",
+    "Fault",
     "FaultMesh",
     "FaultSegment",
     "FaultSurface",
@@ -168,6 +225,7 @@ __all__ = [
     "HeterogeneousEngine",
     "InterseismicInversion",
     "InterseismicModel",
+    "JointResult",
     "LayeredTDE",
     "LocalFrame",
     "LosGrid",
@@ -175,6 +233,7 @@ __all__ = [
     "NodeBasis",
     "Observations",
     "Pattern",
+    "PointSurface",
     "ProfileBootstrap",
     "ProfileFit",
     "RegionalModel",
@@ -186,11 +245,14 @@ __all__ = [
     "SlipModel",
     "SlipSnapshot",
     "StationSeries",
+    "SurfaceGeometry",
     "SweepResult",
     "TSurf",
     "TimeBasis",
     "TimeDependentInversion",
     "TimeDependentModel",
+    "Topography",
+    "TopographyTDE",
     "TrackSeries",
     "VelocityModel",
     "VoxelModel",
@@ -245,6 +307,7 @@ __all__ = [
     "read_grd",
     "read_midas",
     "read_steps",
+    "read_surfaces",
     "read_tenv3",
     "read_tsurf",
     "recovery",
@@ -282,6 +345,8 @@ __all__ = [
     "Production",
     "RankChoice",
     "Recipe",
+    "RectangleFit",
+    "RectangleInversion",
     "Sheet",
     "choose_rank",
     "heldout_residuals",
@@ -292,4 +357,13 @@ __all__ = [
     "read_gnss_offsets",
     "read_licsar",
     "read_offsets",
+    "DipField",
+    "GeometryFit",
+    "GeometryInversion",
+    "TraceFit",
+    "find_trace",
+    "find_traces",
+    "fit_surface",
+    "invert",
+    "refine_trace",
 ]

@@ -23,9 +23,11 @@ What this does not buy is a better slip estimate. The natural argument for a
 covariance model is that a smooth correlated blob is the shape a shallow slip
 patch makes, so an inversion that does not know the noise is correlated will fit
 it with slip. In synthetic recovery tests that did not happen: compared at each
-weighting's own best damping, the whitened solve recovered a planted patch worse
-than the plain one, at every signal-to-noise ratio, effective rank and cell size
-tried.
+weighting's own best damping, the whitened solve recovered a planted patch no
+better than the plain one, to within about 10% over noise seeds. That needs the
+fault edges held as firmly as the whitened data are weighted, which `solve` does
+by default with a noise model; at `boundary_ratio=1`, which holds nothing against
+whitened rows, the whitened solve came out about twice as bad.
 
 The reason is that generalised least squares is minimum variance only among
 unbiased estimators, and this one is biased: bound constrained, and damped hard
@@ -80,8 +82,10 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 import scipy.linalg as sla
-from scipy.optimize import least_squares
+from scipy.linalg import lapack
+from scipy.optimize import brentq, least_squares
 
+from ._threads import map_parallel
 from .diagnostics import DEFAULT_MIN_DISTANCE, _blocks
 
 #: Covariance shapes available to `fit_covariance`. `"exponential"` is
@@ -143,12 +147,16 @@ class CovarianceModel:
     Note the split matters more than the total: the nugget averages down inside a
     quadtree cell and the sill does not, so two models with the same total
     variance imply very different weights on a coarsely sampled scene.
+
+    With `stated` each sample also has its own variance, the square of its `std`,
+    as a GNSS station does; `nugget` is then what all of them have besides.
     """
 
     sill: float
     range_m: float
     nugget: float
     kind: str = "exponential"
+    stated: bool = False
 
     def __post_init__(self):
         if self.kind not in COVARIANCE_KINDS:
@@ -190,19 +198,19 @@ class CovarianceModel:
     def to_dict(self):
         """A JSON-able form."""
         return {"sill": float(self.sill), "range_m": float(self.range_m),
-                "nugget": float(self.nugget), "kind": str(self.kind)}
+                "nugget": float(self.nugget), "kind": str(self.kind), "stated": bool(self.stated)}
 
     @classmethod
     def from_dict(cls, data):
         """Rebuild a model from `to_dict`'s output."""
         return cls(sill=float(data["sill"]), range_m=float(data["range_m"]),
                    nugget=float(data["nugget"]),
-                   kind=str(data.get("kind", "exponential")))
+                   kind=str(data.get("kind", "exponential")), stated=bool(data.get("stated", False)))
 
     def __str__(self):
         return (f"{self.kind}: sill {1e3 * np.sqrt(self.sill):.1f} mm, "
                 f"nugget {1e3 * np.sqrt(self.nugget):.1f} mm, "
-                f"range {self.range_m / 1e3:.1f} km")
+                f"range {self.range_m / 1e3:.1f} km" + (", and each sample's own error" if self.stated else ""))
 
 
 def _detrend(x, y, values, degree=1):
@@ -543,10 +551,12 @@ def _reml_value_grad(p, dist, inv_count, ramp, r, kind):
     c = sill * corr
     c[np.diag_indices_from(c)] += nugget * inv_count
     try:
-        lower = sla.cholesky(c, lower=True)
-    except sla.LinAlgError:
+        lower = np.linalg.cholesky(c)                                  # NumPy's lets other tracks' fits run meanwhile
+    except np.linalg.LinAlgError:
         return 1e300, np.zeros_like(p)
-    ci = sla.cho_solve((lower, True), np.eye(c.shape[0]))
+    # C^-1 from its Cholesky factor (LAPACK potri): a third of the work of solving for the identity
+    ci = lapack.dpotri(lower, lower=1)[0]
+    ci = np.tril(ci) + np.tril(ci, -1).T
     value = 2.0 * np.sum(np.log(np.diag(lower)))
     if ramp.shape[1]:
         cir = ci @ ramp
@@ -635,6 +645,65 @@ def fit_reml(obs, residual, track=None, ramp="quadratic", kind="exponential", st
                            nugget=max(nugget, MIN_NUGGET_FRACTION * sill), kind=kind)
 
 
+def residual_noise(obs, residual, ramp="linear"):
+    """A noise model per track from `residual`: correlated where the samples can show it, else white.
+
+    A track of at least 30 samples at distinct places is fitted by `fit_reml`, and reduced to white noise if nothing
+    stands beside the averaged pixel noise. Stations (too few, or several components at a place) keep their own errors,
+    and share what those leave unexplained (`beyond_stated`); without errors of their own, they take the residuals'
+    variance.
+    """
+    ds = obs.ds
+    track = np.asarray(ds["track"].values).astype(str)
+    correlated = []                                            # the tracks whose samples can show a correlation
+    for name in dict.fromkeys(track):
+        rows = track == name
+        xy = np.column_stack([ds["x"].values[rows], ds["y"].values[rows]])
+        distinct = len(np.unique(np.round(xy), axis=0))
+        if distinct >= 30 and distinct == rows.sum():
+            correlated.append(name)
+
+    def fit(name):
+        kind = ramp.get(name, ramp.get("*", "none")) if isinstance(ramp, dict) else ramp
+        return fit_reml(obs, residual, track=name, ramp=kind)
+
+    with warnings.catch_warnings():                            # set here: it is not safe to set from the threads
+        warnings.simplefilter("ignore", RuntimeWarning)
+        fitted = dict(zip(correlated, map_parallel(fit, correlated)))      # tracks are independent
+
+    out = {}
+    for name in dict.fromkeys(track):
+        rows = track == name
+        if name in fitted:
+            model = fitted[name]
+            count = float(np.median(np.maximum(ds["count"].values[rows], 1))) if "count" in ds else 1.0
+            if model.sill < 0.1 * model.nugget / count:      # nothing beside the averaged pixel noise
+                model = CovarianceModel(sill=0.0, range_m=1e9, nugget=model.total_variance)
+            out[name] = model
+        else:
+            count = float(np.mean(np.maximum(ds["count"].values[rows], 1))) if "count" in ds else 1.0
+            stations = "cell_size" in ds and "std" in ds and not np.any(ds["cell_size"].values[rows] > 0)
+            std = np.asarray(ds["std"].values[rows], dtype=float) if stations else np.zeros(1)
+            if np.all(np.isfinite(std) & (std > 0)):
+                extra = beyond_stated(residual[rows], std) * count
+                out[name] = CovarianceModel(sill=0.0, range_m=1e9, nugget=extra, stated=True)
+            else:
+                variance = max(float(np.mean(residual[rows] ** 2)), 1e-12)
+                out[name] = CovarianceModel(sill=0.0, range_m=1e9, nugget=variance * count)
+    return out
+
+
+def beyond_stated(residual, std):
+    """The variance common to all samples that, added to their own `std ** 2`, makes their residuals agree with it (a
+    mean square of one in units of the two together). Zero if they are fitted within their errors already."""
+    def excess(extra):
+        return float(np.mean(residual ** 2 / (std ** 2 + extra))) - 1.0
+
+    if excess(0.0) <= 0:
+        return 0.0
+    return float(brentq(excess, 0.0, float(np.mean(residual ** 2))))
+
+
 def cell_ratio_warning(obs, model, track=None):
     """Message naming cells too large for the point approximation, or `None`.
 
@@ -698,7 +767,8 @@ def observation_covariance(obs, model, track=None, rows=None):
 
     `C[i, j] = sill * corr(d_ij)` off the diagonal and `sill + nugget / n_i`
     on it -- see the module docstring for why the nugget is the part that
-    averages down and the sill is not.
+    averages down and the sill is not. A `stated` model adds each sample's own
+    `std ** 2` to it.
     """
     ds = obs.ds
     if rows is not None:
@@ -715,6 +785,8 @@ def observation_covariance(obs, model, track=None, rows=None):
 
     counts = _pixel_counts(ds)
     nugget = float(model.nugget) / (counts if counts is not None else 1.0)
+    if model.stated:
+        nugget = nugget + np.asarray(ds["std"].values, dtype=float) ** 2
     cd[np.diag_indices_from(cd)] = float(model.sill) + nugget
     return cd
 
@@ -766,6 +838,8 @@ def scaled_to_unit_variance(model, reference=None):
     rather keep metres, this is the conversion, and `reference` lets several
     tracks share one scale so their *relative* weights survive it.
     """
+    if model.stated:
+        raise ValueError("each sample of this model has its own variance besides, which cannot be rescaled here")
     scale = float(reference if reference is not None else model.total_variance)
     if scale <= 0:
         raise ValueError("reference variance must be positive")

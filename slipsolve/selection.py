@@ -31,9 +31,9 @@ print(choice.rank, check.rank)
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_factor, cho_solve, solve_triangular
 
-from .inversion import box_qp, prior_target, regularization_blocks
+from .inversion import DEFAULT_OPENING, box_qp, prior_target, regularization_blocks, shear_rows
 from .regularize import slip_bounds
 
 #: The default ladder of effective ranks a cross-validation spans.
@@ -54,6 +54,10 @@ KKT_ACCEPT = 1e-3
 #: Ridge added to the diagonal, relative to the mean diagonal, when the effective rank
 #: is computed, so that a nearly singular data block still factorises.
 RANK_JITTER = 1e-12
+#: When the damping's largest diagonal entry exceeds the data block's by this factor, the
+#: effective rank is computed by QR of the stacked system instead of from the normal matrix,
+#: whose condition number is the square of the stacked system's and is heading for 1/eps.
+RANK_QR = 1e10
 
 
 class GridEdge(RuntimeError):
@@ -172,7 +176,8 @@ class NormalSystem:
 
     Attributes:
         inversion: The `SlipInversion` the system was built from.
-        n: The number of basis functions; the slip occupies the first `2 n` parameters.
+        n: The number of basis functions; the slip occupies the first `n_slip` parameters.
+        n_slip: `2 n`, or `3 n` for a tensile inversion (strike slip, dip slip, opening).
         P: The number of parameters, slip and nuisance.
         A: The design matrix, Green's functions then nuisance columns.
         d: The data.
@@ -182,28 +187,36 @@ class NormalSystem:
         loose_solves: The KKT residuals of solves accepted between `KKT_MAX` and `KKT_ACCEPT`.
     """
 
-    def __init__(self, inversion, ss_ratio=1.0, ds_ratio=3.0, boundary_ratio=1.0,
-                 sides=("bottom", "left", "right"), polarity=None, strike=(-10.0, 10.0), dip=(-10.0, 10.0)):
+    def __init__(self, inversion, ss_ratio=1.0, ds_ratio=3.0, boundary_ratio=None,
+                 sides=("bottom", "left", "right"), polarity=None, strike=(-10.0, 10.0), dip=(-10.0, 10.0),
+                 opening=None):
         if getattr(inversion, "_chol", None) is not None:
             raise ValueError("NormalSystem supports per-row weights only; this inversion has a full covariance")
         self.inversion = inversion
+        tensile = getattr(inversion, "tensile", False)
+        if not tensile and opening is not None:
+            raise ValueError("opening= needs an inversion built with tensile=True")
         self.n = int(inversion.basis.n_basis)
+        self.n_slip = int(inversion.n_slip)
         self.A = np.hstack([inversion.g, inversion.ramp]) if inversion.n_ramp else np.asarray(inversion.g, float)
         self.d = np.asarray(inversion.d, float)
         self._weights = np.asarray(inversion.w, float)
         self._track = np.asarray(inversion.obs.ds["track"].values).astype(str)
         smooth, boundary = regularization_blocks(inversion, ss_ratio, ds_ratio, boundary_ratio, sides)
-        self.rows = max(1, smooth.shape[0])
+        self.rows = max(1, shear_rows(inversion, smooth))
+        self._S, self._B = smooth.toarray(), boundary.toarray()
         self._SS = (smooth.T @ smooth).toarray()
         self._BB = (boundary.T @ boundary).toarray()
         target = prior_target(inversion, boundary)
         self._Bt = np.asarray(boundary.T @ target, float).ravel()
-        lo, hi = slip_bounds(self.n, tuple(strike), tuple(dip), polarity)
-        extra = self.A.shape[1] - 2 * self.n
+        if tensile:
+            opening = DEFAULT_OPENING if opening is None else tuple(opening)
+        lo, hi = slip_bounds(self.n, tuple(strike), tuple(dip), polarity, opening=opening)
+        extra = self.A.shape[1] - self.n_slip
         self.lo = np.concatenate([lo, np.full(extra, -np.inf)])
         self.hi = np.concatenate([hi, np.full(extra, np.inf)])
         self.P = self.A.shape[1]
-        self._nuisance = self.A[:, 2 * self.n:] != 0
+        self._nuisance = self.A[:, self.n_slip:] != 0
         self._cache = {}
         self.x_last = None
         self.loose_solves = []
@@ -226,13 +239,13 @@ class NormalSystem:
 
     def starved(self, keep):
         """The nuisance columns with no row in `keep`: singular, so every solve pins them to zero."""
-        return 2 * self.n + np.flatnonzero(~self._nuisance[keep].any(axis=0))
+        return self.n_slip + np.flatnonzero(~self._nuisance[keep].any(axis=0))
 
     def unpredictable(self, rows, cols):
         """Of `rows`, those loading a column in `cols`: their constant was never fitted."""
         if not len(cols):
             return np.zeros(len(rows), bool)
-        return self._nuisance[np.ix_(rows, np.asarray(cols) - 2 * self.n)].any(axis=1)
+        return self._nuisance[np.ix_(rows, np.asarray(cols) - self.n_slip)].any(axis=1)
 
     @staticmethod
     def pinned(N, cols):
@@ -267,10 +280,19 @@ class NormalSystem:
 
     def rank(self, lam, drop=None):
         """The effective rank at weight `lam`: the trace of the slip block of the resolution matrix."""
-        D, _, _ = self.normal(drop)
-        T = D + self.damping(lam)
-        T.flat[:: self.P + 1] += RANK_JITTER * (np.trace(D) or np.trace(T)) / self.P
-        return float(np.trace(cho_solve(cho_factor(T, lower=True), D)[:2 * self.n, :2 * self.n]))
+        D, _, w = self.normal(drop)
+        damping = self.damping(lam)
+        jitter = RANK_JITTER * (np.trace(D) or np.trace(damping)) / self.P
+        if np.diag(damping).max() <= RANK_QR * np.diag(D).max():
+            T = D + damping
+            T.flat[:: self.P + 1] += jitter
+            X = cho_solve(cho_factor(T, lower=True), D)
+        else:  # the ends of `lam_for_rank`'s bracket: R'R = D + damping + jitter, without forming it
+            stacked = np.vstack([self.A * w[:, None], float(lam) / self.rows * self._S, self._B,
+                                 np.sqrt(jitter) * np.eye(self.P)])
+            R = np.linalg.qr(stacked, mode="r")
+            X = solve_triangular(R, solve_triangular(R, D, trans="T"))
+        return float(np.trace(X[:self.n_slip, :self.n_slip]))
 
     def lam_for_rank(self, rank, drop=None, lo=1e-8, hi=1e10, tol=1e-4):
         """The weight whose effective rank is `rank`, by bisection in log weight."""

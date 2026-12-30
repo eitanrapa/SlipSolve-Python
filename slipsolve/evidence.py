@@ -81,11 +81,12 @@ def smoothing_precision(mesh, ss_ratio=1.0, ds_ratio=1.0,
     one already built), restricted to the nodes off the zero-slip `sides`.
     Those nodes are held at zero, so their rows still penalise their neighbours
     and `Q` is positive definite. The indices point into the `2n` nodal
-    vector, strike-slip first.
+    vector, strike-slip first; an `operator` with a third block, for opening, gives
+    indices into the `3n` vector.
     """
     op = laplace_beltrami(mesh, ss_ratio, ds_ratio) if operator is None else operator
     keep = np.flatnonzero(~pinned_nodes(mesh, sides))
-    free = np.concatenate([keep, mesh.n_nodes + keep])
+    free = np.concatenate([keep + k * mesh.n_nodes for k in range(op.shape[1] // mesh.n_nodes)])
     sub = op.tocsc()[:, free]
     return np.asarray((sub.T @ sub).todense()), free
 
@@ -239,7 +240,8 @@ class GeometryEvidence:
         z2 = self._z(dec, dh) ** 2
         a2 = self.alpha2[:, None]
         inv = 1.0 / (mu[None, :] + a2)
-        s = np.maximum(s0[None, :] - inv @ z2, np.finfo(float).tiny)
+        # (a floor in proportion: a near-singular design must not turn round-off into an overflow in `gradient`)
+        s = np.maximum(s0[None, :] - inv @ z2, 1e-15 * s0[None, :] + np.finfo(float).tiny)
         common = 0.5 * self.p * np.log(self.alpha2) - 0.5 * np.sum(np.log(mu[None, :] + a2), axis=1)
         l_int = common[:, None] - 0.5 * (n - self.k) * np.log(s)
         l_fix = common[:, None] - 0.5 * s
@@ -278,7 +280,7 @@ class GeometryEvidence:
         z = self._z(dec, dh)[:, 0]
         a2 = self.alpha2
         inv = 1.0 / (mu[None, :] + a2[:, None])                                   # (A, p)
-        s = np.maximum(s0 - inv @ (z * z), np.finfo(float).tiny)
+        s = np.maximum(s0 - inv @ (z * z), 1e-15 * s0 + np.finfo(float).tiny)
         level = (0.5 * self.p * np.log(a2) - 0.5 * np.sum(np.log(mu[None, :] + a2[:, None]), axis=1)
                  - 0.5 * (n - self.k) * np.log(s))
         w = np.exp(level - logsumexp(level))

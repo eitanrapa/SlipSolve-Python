@@ -27,6 +27,7 @@ from slipsolve import (
     CovarianceModel,
     FaultMesh,
     FaultTrace,
+    LocalFrame,
     Observations,
     SlipInversion,
 )
@@ -469,8 +470,8 @@ def test_whitening_does_not_by_itself_improve_the_slip_estimate(signal_setup):
     shallow slip patch and gets fitted as one unless the inversion is told
     otherwise. That intuition does not survive contact with this problem:
     compared at each arm's own optimum smoothing, the whitened solve recovers the
-    planted slip *worse* than the plain one, across seeds, signal-to-noise
-    ratios, matched effective rank and sampling densities.
+    planted slip no better than the plain one, to within about 10% over noise
+    seeds.
 
     The reason is that GLS is the minimum-variance estimator only among
     unbiased ones. This estimator is nothing of the sort: it is bound
@@ -485,21 +486,27 @@ def test_whitening_does_not_by_itself_improve_the_slip_estimate(signal_setup):
     numbers describe the system actually solved, and that the noise is stated
     rather than assumed. Those are the tests above; this one records what a
     covariance does not buy.
+
+    The edges must be held as firmly as the data are weighted, which is the
+    default with a noise model. At `boundary_ratio=1`, which holds nothing
+    against whitened rows, the whitened solve comes out about twice as bad.
     """
     _, _, mesh, truth, parts = signal_setup
     obs = Observations.concat(parts, normalize="none")
     model = CovarianceModel(sill=SILL, range_m=RANGE, nugget=NUGGET)
     bounds = {"strike": (-10.0, 0.0), "dip": (-1.0, 1.0)}
     truth_ss = np.asarray(truth, dtype=float)[:mesh.n_elements]
+    whitened = SlipInversion(mesh, obs, ramp="offset", covariance=model)
 
     best = {}
-    for name, inversion in (
-        ("plain", SlipInversion(mesh, obs, ramp="offset")),
-        ("whitened", SlipInversion(mesh, obs, ramp="offset", covariance=model)),
+    for name, inversion, ratio in (
+        ("plain", SlipInversion(mesh, obs, ramp="offset"), None),
+        ("whitened", whitened, None),
+        ("loose edges", whitened, 1.0),
     ):
         errors = []
         for lam in np.logspace(-1, 4.5, 14):
-            m = inversion.solve(smoothing=float(lam), max_iter=400, **bounds)
+            m = inversion.solve(smoothing=float(lam), max_iter=400, boundary_ratio=ratio, **bounds)
             if m.converged:
                 errors.append(float(np.sqrt(np.mean(
                     (m.strike_slip - truth_ss) ** 2))))
@@ -508,12 +515,12 @@ def test_whitening_does_not_by_itself_improve_the_slip_estimate(signal_setup):
 
     # Both recover the patch; neither is broken. The point is only that whitening
     # is not the thing that improves it.
-    assert best["plain"] < 0.5 and best["whitened"] < 0.5, best
-    assert best["whitened"] > best["plain"], (
-        "Whitening beat the plain solve here. That contradicts a result measured "
-        "over 5 seeds, 3 SNRs, matched rank and two sampling densities -- so "
-        f"check what changed rather than relaxing this: {best}"
+    assert best["plain"] < 0.1 and best["whitened"] < 0.1, best
+    assert best["whitened"] > 0.8 * best["plain"], (
+        "Whitening clearly beat the plain solve here. That contradicts a result "
+        f"measured over several noise seeds, so check what changed: {best}"
     )
+    assert best["loose edges"] > 1.5 * best["whitened"], best
 
 
 def test_chi_square_is_absent_without_a_noise_model(signal_setup):
@@ -835,3 +842,20 @@ def test_reml_fits_every_track_unless_told_which():
     assert all(isinstance(m, CovarianceModel) for m in fits.values())
     with pytest.raises(ValueError, match="values for"):
         C.fit_reml(obs, values_a, ramp="linear")
+
+
+def test_stations_keep_their_own_errors():
+    """What good and poor stations leave unexplained beyond their own errors is shared between them; the errors are
+    not."""
+    rng = np.random.default_rng(3)
+    std = np.where(np.arange(300) % 5 == 0, 0.02, 0.0015)
+    x, y = np.repeat(rng.uniform(-3e4, 3e4, (2, 100)), 3, axis=1)
+    obs = Observations.from_points(x, y, np.zeros(300), np.tile(np.eye(3), (100, 1)), std, name="gnss",
+                                   frame=LocalFrame(-68.4, 10.5), epsg=None)
+    model = C.residual_noise(obs, rng.normal(0.0, np.hypot(std, 0.003)))["gnss"]
+    assert model.stated and model.sill == 0
+    assert np.sqrt(model.nugget) == pytest.approx(0.003, rel=0.2)
+    np.testing.assert_allclose(np.diag(C.observation_covariance(obs, model)), std ** 2 + model.nugget)
+    assert CovarianceModel.from_dict(model.to_dict()) == model
+    # fitted within their errors: nothing to add
+    assert C.residual_noise(obs, 0.5 * std)["gnss"].nugget == 0

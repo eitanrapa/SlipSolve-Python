@@ -478,9 +478,9 @@ def _start_worker(spec):
     _WORKER["halfspace"] = HalfSpaceTDE(payload if kind == "halfspace" else 0.25)
 
 
-def _green_rows(mesh, obs, frame_looks=False):
+def _green_rows(mesh, obs, frame_looks=False, near=None):
     return np.asarray(SlipInversion(mesh, obs, engine=_WORKER["engine"], ramp="none", basis="node",
-                                    frame_looks=frame_looks).g, float)
+                                    frame_looks=frame_looks, averaging_mesh=near).g, float)
 
 
 def _worker_pool(engine, workers):
@@ -491,18 +491,20 @@ def _worker_pool(engine, workers):
                                initargs=(_engine_spec(engine),))
 
 
-def _cached_green(mesh, obs, engine, *, frame_looks=False, cache=None, pool=None, workers=1):
+def _cached_green(mesh, obs, engine, *, frame_looks=False, cache=None, pool=None, workers=1, near=None):
     """`(g, seconds)`: the node-basis Green's matrix of `obs` against `mesh`, and how long it took.
 
     With `cache` (a directory) the matrix is read from or saved to a file named by what it
     depends on: the mesh's nodes and triangles, the samples' positions and look vectors, the
     engine and `frame_looks`. `seconds` is None when it was read. `pool`, a callable
     returning a process pool or None, is asked only when the matrix has to be assembled; the
-    rows are then split into `3 * workers` chunks.
+    rows are then split into `3 * workers` chunks. `near` is `SlipInversion`'s `averaging_mesh`.
     """
     path = None
     if cache is not None:
         rotated = "_fl" if frame_looks else ""
+        if near is not None and "quad_w" in obs.ds:
+            rotated += f"_near{near.digest()[:8]}"
         path = Path(cache) / f"g_{mesh.digest()[:12]}_{_digest(obs)}_{_engine_key(engine)}{rotated}.npy"
         if path.exists():
             return np.load(path), None
@@ -510,10 +512,10 @@ def _cached_green(mesh, obs, engine, *, frame_looks=False, cache=None, pool=None
     executor = pool() if pool is not None else None
     if executor is None:
         g = np.asarray(SlipInversion(mesh, obs, engine=engine, ramp="none", basis="node",
-                                     frame_looks=frame_looks).g, float)
+                                     frame_looks=frame_looks, averaging_mesh=near).g, float)
     else:
         edges = np.linspace(0, obs.n, 3 * int(workers) + 1).astype(int)
-        jobs = [(mesh, Observations(obs.ds.isel(obs=slice(a, b))), frame_looks)
+        jobs = [(mesh, Observations(obs.ds.isel(obs=slice(a, b))), frame_looks, near)
                 for a, b in zip(edges[:-1], edges[1:]) if b > a]
         g = np.vstack(list(executor.map(_green_rows, *zip(*jobs))))
     if path is not None:
@@ -600,8 +602,9 @@ def _engine_key(engine):
 
 def _digest(obs):
     h = hashlib.sha1()
-    for k in ("x", "y", "look_e", "look_n", "look_u"):
-        h.update(np.ascontiguousarray(obs.ds[k].values, dtype=float).tobytes())
+    for k in ("x", "y", "look_e", "look_n", "look_u", "cell_size", "quad_x", "quad_y", "quad_w"):
+        if k in obs.ds:
+            h.update(np.ascontiguousarray(obs.ds[k].values, dtype=float).tobytes())
     return h.hexdigest()[:16]
 
 

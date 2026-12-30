@@ -99,6 +99,10 @@ of its valid pixels, with the look vector averaged over the same pixels and
 renormalised. Cells with less than `min_valid_fraction` of valid pixels are
 dropped.
 
+The inversions model each sample as the mean of its cell, not its value at a point: for cells
+close to the source they average the Green's functions over 4 or 16 points. `quadrature=False`
+treats every sample as a point.
+
 `exclude_within` drops samples closer than that distance to the trace. It is
 required in practice: a dislocation solution is singular on the fault, and a
 sample on the trace gives a non-finite Green's function, which the inversion
@@ -221,8 +225,9 @@ Each row measures the displacement along its own unit vector, so a three-compone
 station is three rows with looks \((1, 0, 0)\), \((0, 1, 0)\) and \((0, 0, 1)\). The
 weight is \(1/\sigma\). Coordinates are lon/lat by default, any EPSG code with
 `epsg=`, or local metres with `epsg=None`. With `normalize="none"` the InSAR rows
-keep weight 1, so either weight them by their noise as well (a covariance model, or
-`weights=`) or expect the GNSS to count for little.
+keep weight 1, against several hundred for a GNSS row (\(\sigma\) is in metres), so
+weight them by their noise as well (a covariance model, or `weights=`): otherwise
+the GNSS decides nearly everything.
 
 ## Noise
 

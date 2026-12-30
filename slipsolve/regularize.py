@@ -29,15 +29,23 @@ import scipy.sparse as sp
 #: not be mixed unscaled.
 MEAN_VALUE_SCALE = 0.5
 
+#: An opposite angle within this of 90 degrees (radians) counts as right, not acute. Structured fault meshes are
+#: full of exact right angles, and without a margin roundoff decides which weight such an edge gets -- a
+#: cotangent of zero or a mean-value weight of about 0.4 -- so the same mesh in other units gets another operator.
+ACUTE_MARGIN = 1e-8
+
 
 def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform",
-                       mesh=None, parts=None):
+                       mesh=None, ts_ratio=None, parts=None):
     """Rows penalising the slip difference across each shared element edge.
 
     `neighbors` is the `(m, 3)` adjacency from
     `slipsolve.mesh.FaultMesh.neighbors`, with `-1` for a
     boundary edge. Returns a sparse `(2 * n_edges, 2 * m)` matrix: one row per
     undirected edge in each of the strike and dip blocks.
+
+    `ts_ratio`, when given, adds a third block for opening (tensile dislocation),
+    scaled by it, and the matrix is `(3 * n_edges, 3 * m)`.
 
     `ss_ratio` and `ds_ratio` scale the two blocks independently. A larger
     `ds_ratio` smooths dip-slip harder than strike-slip, which is the usual
@@ -79,8 +87,10 @@ def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform
             if j >= 0:
                 edges.add((min(i, int(j)), max(i, int(j))))
     edges = sorted(edges)
+    ratios = [ss_ratio, ds_ratio] + ([] if ts_ratio is None else [ts_ratio])
+    modes = len(ratios)
     if not edges:
-        return sp.csr_matrix((0, 2 * n_elements))
+        return sp.csr_matrix((0, modes * n_elements))
 
     scale = np.ones(len(edges))
     if weighting == "length":
@@ -94,7 +104,7 @@ def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform
 
     rows, cols, vals = [], [], []
     for r, (i, j) in enumerate(edges):
-        for block, ratio in ((0, ss_ratio), (1, ds_ratio)):
+        for block, ratio in enumerate(ratios):
             row = r + block * len(edges)
             offset = block * n_elements
             weight = ratio * scale[r]
@@ -105,12 +115,12 @@ def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform
             vals += [weight, -weight]
 
     return sp.csr_matrix(
-        (vals, (rows, cols)), shape=(2 * len(edges), 2 * n_elements)
+        (vals, (rows, cols)), shape=(modes * len(edges), modes * n_elements)
     )
 
 
 def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
-                     mass="voronoi", parts=None):
+                     mass="voronoi", ts_ratio=None, parts=None):
     """Smoothing for a **nodal** slip field: a Laplacian on the fault surface.
 
     `neighbor_smoothing` differences neighbouring *elements*, which is the
@@ -137,7 +147,23 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
 
     `parts`, one label per node, cuts the second block between nodes of different parts,
     as in `neighbor_smoothing`.
+
+    The mesh keeps the operator: a cross-validation asks for it once a solve.
     """
+    kept = mesh.__dict__.setdefault("_laplacians", {})
+    parts = None if parts is None else np.asarray(parts)
+    cut = (form, mass) if parts is None or np.all(parts == parts[0]) else (form, mass, parts.tobytes())
+    for key, labels in (((form, mass), None), (cut, parts)):
+        if key not in kept:
+            kept[key] = _unit_laplacian(mesh, form, mass, labels)
+    blocks = [ss_ratio * kept[form, mass], ds_ratio * kept[cut]]
+    if ts_ratio is not None:
+        blocks.append(ts_ratio * kept[form, mass])
+    return sp.block_diag(blocks, format="csr")
+
+
+def _unit_laplacian(mesh, form, mass, parts=None):
+    """`laplace_beltrami`'s operator for one component of the slip, on the uncut operator's scale."""
     nodes = mesh.nodes
     n = mesh.n_nodes
     rings = _one_rings(mesh.triangles, n)
@@ -175,20 +201,14 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
     # parameter to zero. Normalising by the operator's own norm gives the
     # intended mesh invariance directly.
     row_sum = np.abs(operator).sum(axis=1).max()
-    norm = 2.0 / float(row_sum) if row_sum > 0 else 1.0
-    operator = second = operator * norm
-    parts = None if parts is None else np.asarray(parts)
-    if parts is not None and np.any(parts != parts[0]):
+    if parts is not None:
         edges = weights.tocoo()
         edges.data = np.where(parts[edges.row] == parts[edges.col], edges.data, 0.0)
-        second = assemble(edges.tocsr()) * norm
-
-    zero = sp.csr_matrix((n, n))
-    return sp.bmat([[ss_ratio * operator, zero], [zero, ds_ratio * second]],
-                   format="csr")
+        operator = assemble(edges.tocsr())
+    return operator * (2.0 / float(row_sum)) if row_sum > 0 else operator
 
 
-def scale_smoothing(smooth, smoothing):
+def scale_smoothing(smooth, smoothing, n_rows=None):
     """Apply `smoothing` to a smoothing operator, scalar or per row.
 
     `solve` divides by the row count, as the reference implementation does; that
@@ -196,6 +216,10 @@ def scale_smoothing(smooth, smoothing):
     cannot drift apart. It does not make one weight mean the same on a coarser or a
     finer mesh: the penalty a given slip field pays falls with the element size, so a
     weight carried to another mesh should be chosen again, at the same rank.
+
+    `n_rows` is the row count to divide by, when it is not the operator's own: an
+    inversion with opening passes the rows of its two shear blocks, so that a
+    weight means for strike and dip slip what it means without opening.
 
     A **scalar** multiplies the whole operator, which is Tikhonov: one prior
     variance for every regularized quantity, wherever it sits on the fault.
@@ -205,7 +229,7 @@ def scale_smoothing(smooth, smoothing):
     `(lambda/n)^2 H'H`. See `slipsolve.resolution.epic_prior` for the
     one way of choosing those weights that is not arbitrary.
     """
-    n = max(1, smooth.shape[0])
+    n = max(1, smooth.shape[0] if n_rows is None else int(n_rows))
     weights = np.asarray(smoothing, dtype=float)
     if weights.ndim == 0:
         return smooth * (float(weights) / n)
@@ -236,7 +260,7 @@ def _edge_weight(nodes, i, j, opposite, rings):
     third = sorted(set(opposite))
     if len(third) == 2:
         angles = [_angle_at(nodes, i, j, k) for k in third]
-        if all(0.0 < a < np.pi / 2 for a in angles):
+        if all(0.0 < a < np.pi / 2 - ACUTE_MARGIN for a in angles):
             weight = 0.5 * sum(1.0 / np.tan(a) for a in angles)
             if np.isfinite(weight) and weight > 0:
                 return weight
@@ -308,7 +332,7 @@ def _mixed_mass(mesh, kind="voronoi"):
     return np.maximum(mass, 1e-15)
 
 
-def zero_slip_boundary(mesh, sides=("bottom", "left", "right"), ratio=1.0):
+def zero_slip_boundary(mesh, sides=("bottom", "left", "right"), ratio=1.0, components=2):
     """Rows pulling slip toward zero on the named edges of the mesh.
 
     A mesh is a finite piece of a fault that continues past it, so without this
@@ -318,7 +342,8 @@ def zero_slip_boundary(mesh, sides=("bottom", "left", "right"), ratio=1.0):
     unconstrained, since surface rupture is a real and interesting outcome.
 
     Returns a sparse `(k, 2 * m)` selection matrix with `ratio` on the
-    flagged elements' strike and dip parameters -- only the non-zero rows. The
+    flagged elements' strike and dip parameters -- only the non-zero rows
+    (`components=3` holds opening too, and the matrix has `3 * m` columns). The
     reference builds a dense `2m x 2m` diagonal for each enabled side and stacks
     them, appending `2m` rows per side of which almost all are zero.
     """
@@ -328,24 +353,28 @@ def zero_slip_boundary(mesh, sides=("bottom", "left", "right"), ratio=1.0):
 
     idx = np.nonzero(flagged)[0]
     if idx.size == 0:
-        return sp.csr_matrix((0, 2 * mesh.n_elements))
+        return sp.csr_matrix((0, components * mesh.n_elements))
 
-    cols = np.concatenate([idx, idx + mesh.n_elements])
+    cols = np.concatenate([idx + k * mesh.n_elements for k in range(components)])
     rows = np.arange(cols.size)
     return sp.csr_matrix(
         (np.full(cols.size, float(ratio)), (rows, cols)),
-        shape=(cols.size, 2 * mesh.n_elements),
+        shape=(cols.size, components * mesh.n_elements),
     )
 
 
-def slip_bounds(n_elements, strike=(-10.0, 10.0), dip=(-10.0, 10.0), polarity=None):
+def slip_bounds(n_elements, strike=(-10.0, 10.0), dip=(-10.0, 10.0), polarity=None, opening=None):
     """Lower and upper bounds on the parameter vector, in metres.
+
+    `opening` adds a third block, the limits on opening (positive when the faces
+    move apart). `None`, the default, is a shear-only parameter vector.
 
     `polarity` optionally forces the *sense* of slip as
     `(strike, dip)` flags: `+1` restricts that component to be
     non-negative, `-1` to be non-positive, `0` or `None` leaves it free.
-    A third element is accepted and ignored, so the reference's
-    `(strike, dip, tensile)` triples can be passed unchanged.
+    A third element is the sense of opening (`+1`: no closing), so the
+    reference's `(strike, dip, tensile)` triples can be passed unchanged;
+    without `opening` it is ignored.
 
     Because positive strike-slip is left-lateral (see `slipsolve`), a
     known **right-lateral** fault wants `polarity=(-1, 0)`. This is the
@@ -359,11 +388,12 @@ def slip_bounds(n_elements, strike=(-10.0, 10.0), dip=(-10.0, 10.0), polarity=No
     def limit(value):
         return np.broadcast_to(np.asarray(value, dtype=float), (n_elements,))
 
-    lo = np.concatenate([limit(strike[0]), limit(dip[0])])
-    hi = np.concatenate([limit(strike[1]), limit(dip[1])])
+    blocks = [strike, dip] + ([] if opening is None else [opening])
+    lo = np.concatenate([limit(b[0]) for b in blocks])
+    hi = np.concatenate([limit(b[1]) for b in blocks])
 
     if polarity is not None:
-        for block, flag in enumerate(list(polarity)[:2]):
+        for block, flag in enumerate(list(polarity)[:len(blocks)]):
             if not flag:
                 continue
             sl = slice(block * n_elements, (block + 1) * n_elements)
@@ -374,7 +404,7 @@ def slip_bounds(n_elements, strike=(-10.0, 10.0), dip=(-10.0, 10.0), polarity=No
 
     if np.any(lo > hi):
         raise ValueError(
-            "Bounds are empty: a polarity flag contradicts the strike/dip range."
+            "Bounds are empty: a polarity flag contradicts the strike/dip/opening range."
         )
     return lo, hi
 

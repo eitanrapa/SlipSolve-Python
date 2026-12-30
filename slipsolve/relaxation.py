@@ -196,7 +196,7 @@ def _layers(model, rheology=()):
     for top in cuts:
         _, vp, vs, rho = [layer for layer in layers if layer[0] <= top][-1]
         mu = rho * vs ** 2
-        lam = rho * vp ** 2 - 2.0 * mu
+        lam = rho * (vp ** 2 - 2.0 * vs ** 2)  # `VelocityModel.lam`'s arithmetic, so every solver sees the same bits
         flow = next((r for r in rheology if r.contains(top)), None)
         flow = None if _elastic(flow) else flow
         same = (tops and np.isclose(lams[-1], lam, rtol=1e-12) and np.isclose(mus[-1], mu, rtol=1e-12)
@@ -542,6 +542,9 @@ def _evaluate(sources, stacks, grid, x, y, budget=4e6):
 
 
 def _model_parts(model, frame):
+    if getattr(model, "tensile", False) and np.any(model.opening):
+        raise ValueError("relaxation is computed for shear slip only; this model has opening, "
+                         "which would be silently left out")
     mesh = model.mesh if frame is None else model.mesh.in_frame(frame)
     return mesh, model.basis, model.strike_slip, model.dip_slip
 

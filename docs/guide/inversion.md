@@ -16,6 +16,7 @@ model = inversion.solve(smoothing=0.3, polarity=(-1, 0, 0))
 | Argument | Meaning |
 |---|---|
 | `engine` | the Green's functions; [`HalfSpaceTDE()`](elastic-models.md) by default |
+| `tensile`, `ts_ratio` | solve for [opening](opening.md) as well, and its smoothing |
 | `ramp` | per-track nuisance columns, below |
 | `basis` | `"element"` (constant slip per triangle, default) or `"node"` (continuous piecewise-linear slip) |
 | `velocity_model` | the rigidity used for the moment; 30 GPa without it |
@@ -49,7 +50,8 @@ is refined.
 operator for a spatially variable prior (see `epic_prior` in
 [Regularization](regularization.md)). `ss_ratio` and `ds_ratio` scale the
 strike-slip and dip-slip blocks separately; the default `ds_ratio=3` smooths
-dip-slip harder, the usual choice on a strike-slip fault.
+dip-slip harder, the usual choice on a strike-slip fault. Without `smoothing`, `solve` uses 0.3, or,
+for data weighted by a noise model, the weight blocked cross-validation picks.
 
 - With the element basis, \(\mathbf{L}\) penalises the slip difference across each
   shared edge, one row per edge. `smooth_weighting="length"` divides each row by the
@@ -65,7 +67,8 @@ choice: the smoothing weight moves a slip model much further than the mesh does.
 ## Zero-slip edges
 
 `sides` (default `("bottom", "left", "right")`) pulls slip toward zero on the named
-edges of the mesh, with weight `boundary_ratio`. A mesh is a finite piece of a fault
+edges of the mesh, with weight `boundary_ratio` (by default 1, or for data weighted by a noise model
+large enough to hold the edges, since those weights are far larger). A mesh is a finite piece of a fault
 that continues past it, and without these rows the inversion tends to put slip on
 the edges, where the data constrain it least. The free surface (`"top"`) is
 normally left out, since surface rupture is a real outcome.
@@ -133,9 +136,9 @@ prediction.
   check is refused with a warning and the problem is re-solved by one of the other
   two: `"lsq_linear_dense"` for up to 1000 parameters, `"lsq_linear"` above.
   `model.options["method"]` records what ran.
-- `"lsq_linear_dense"`: the stacked system as a dense matrix with exact inner
-  solves. Accurate, but its cost grows with rows times parameters squared, so it is
-  for small problems.
+- `"lsq_linear_dense"`: the stacked system as a dense matrix, by bounded-variable
+  least squares. It reaches the minimum however weak the smoothing, but each of its
+  steps grows with the parameters cubed, so it is for small problems.
 - `"lsq_linear"`: scipy's trust-region solver on the stacked system, applied as an
   operator, so the sparse smoothing rows are never densified. It can stop short of
   the minimum, by more as the smoothing weakens.

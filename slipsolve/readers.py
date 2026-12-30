@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ._geo import LosGrid
+from ._geo import LosGrid, zarr_write_kwargs
 
 #: Sentinel-1's C-band wavelength, m.
 SENTINEL1_WAVELENGTH = 0.05546576
@@ -221,7 +221,7 @@ def on_lattice(grids, frame, spacing, bounds, resampling="median", cache=None):
                 clean = grid.ds.drop_vars("spatial_ref", errors="ignore")
                 for v in clean.variables.values():
                     v.encoding.clear()
-                clean.to_zarr(paths[name], mode="w")
+                clean.to_zarr(paths[name], mode="w", **zarr_write_kwargs())
             out[name] = grid
     return {name: out[name] for name in grids}
 

@@ -14,14 +14,16 @@ channels:
   - conda-forge
 dependencies:
   - python=3.11
-  - numpy
+  - numpy>=1.25
   - h5py
   - scipy
-  - xarray
-  - zarr>=2.18,<3
+  - xarray>=2025.6.1
+  - zarr>=2.18
   - rioxarray
   - pyproj
   - matplotlib
+  - numba
+  - threadpoolctl
   # Optional [dev]
   - pytest
   - pytest-xdist

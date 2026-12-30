@@ -41,7 +41,27 @@ substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT
 WARRANTY OF ANY KIND.
 """
 
+import os
+
 import numpy as np
+
+from ._threads import run_blocks
+
+_kernels = {}
+
+
+def compiled():
+    """The numba kernels (`slipsolve._tde_numba`), or None: numba is not installed, or `SLIPSOLVE_NUMBA=0` asks for
+    the numpy code."""
+    if os.environ.get("SLIPSOLVE_NUMBA", "").strip() == "0":
+        return None
+    if "module" not in _kernels:
+        try:
+            from . import _tde_numba
+        except ImportError:                       # no numba, or one that does not support this numpy or Python
+            _tde_numba = None
+        _kernels["module"] = _tde_numba
+    return _kernels["module"]
 
 
 def tde_disp_hs(x, y, z, p1, p2, p3, ss, ds, ts, nu=0.25):
@@ -291,11 +311,30 @@ def tde_disp_hs_unit_many(x, y, z, triangles, nu=0.25):
     tri, nu_l = tris[live], nu[live]
     image = tri.copy()
     image[:, :, 2] = -image[:, :, 2]
+    kernels = compiled()
     with np.errstate(divide="ignore", invalid="ignore"):
-        total = (_disp_fs_many(x, y, z, tri, nu_l) + _disp_fs_many(x, y, z, image, nu_l)
-                 + _disp_har_func_many(x, y, z, tri, nu_l))
+        if kernels is None:
+            total = (_disp_fs_many(x, y, z, tri, nu_l) + _disp_fs_many(x, y, z, image, nu_l)
+                     + _disp_har_func_many(x, y, z, tri, nu_l))
+        else:
+            total = np.zeros((tri.shape[0], 3, 3, x.size))
+            points = _contiguous(x, y, z)
+            fs = [_fs_arrays(t, nu_l) for t in (tri, image)]
+            har = _har_arrays(tri, nu_l)
+            x2, y2, z2 = (v[None] for v in points)
+
+            def block(t0, t1, n0, n1):
+                for constants in fs:
+                    kernels.add_fs(x2, y2, z2, *constants, t0, t1, n0, n1, total)
+                kernels.add_har(*points, *har, t0, t1, n0, n1, total)
+
+            run_blocks(block, tri.shape[0], x.size)
     out[live] = total
     return out
+
+
+def _contiguous(*arrays):
+    return tuple(np.ascontiguousarray(a, dtype=float) for a in arrays)
 
 
 def _element_basis_many(tris, image=False):
@@ -320,21 +359,59 @@ _UNIT_BY = np.array([1.0, 0.0, 0.0])[:, None, None]  # strike drives by
 _UNIT_BZ = np.array([0.0, 1.0, 0.0])[:, None, None]  # dip drives bz
 
 
-def _disp_fs_many(x, y, z, tris, nu):
-    """`_disp_fs_m` for unit slips and many triangles: `(n_tri, 3 slips, 3 ENU, npts)`."""
+def _fs_frame(tris):
+    """Each triangle's frame (rows normal, strike, dip), its vertex P2, the other vertices in the frame, its sides'
+    unit vectors and its angles: what `_disp_fs_many` needs, in either form."""
     vnorm, vstrike, vdip = _element_basis_many(tris, image=True)
     at = np.stack([vnorm, vstrike, vdip], axis=1)                    # rows: the TD frame
     p1, p2, p3 = tris[:, 0], tris[:, 1], tris[:, 2]
-    rel = np.stack([x, y, z])[None] - p2[:, :, None]                 # (n_tri, 3, npts)
-    xt, yt, zt = np.moveaxis(np.einsum("tij,tjn->tin", at, rel), 1, 0)
     q1 = np.einsum("tij,tj->ti", at, p1 - p2)
     q3 = np.einsum("tij,tj->ti", at, p3 - p2)
     e12 = -q1 / np.linalg.norm(q1, axis=1, keepdims=True)
     e13 = (q3 - q1) / np.linalg.norm(q3 - q1, axis=1, keepdims=True)
     e23 = q3 / np.linalg.norm(q3, axis=1, keepdims=True)
-    a_ang = np.arccos(np.clip((e12 * e13).sum(axis=1), -1.0, 1.0))[:, None]
-    b_ang = np.arccos(np.clip(-(e12 * e23).sum(axis=1), -1.0, 1.0))[:, None]
-    c_ang = np.arccos(np.clip((e23 * e13).sum(axis=1), -1.0, 1.0))[:, None]
+    a_ang = np.arccos(np.clip((e12 * e13).sum(axis=1), -1.0, 1.0))
+    b_ang = np.arccos(np.clip(-(e12 * e23).sum(axis=1), -1.0, 1.0))
+    c_ang = np.arccos(np.clip((e23 * e13).sum(axis=1), -1.0, 1.0))
+    return at, p2, q1, q3, (e13, e12, e23), (a_ang, b_ang, c_ang)
+
+
+def _fs_arrays(tris, nu):
+    """`_fs_frame` as `_tde_numba.add_fs` takes it."""
+    at, p2, q1, q3, sides, angles = _fs_frame(tris)
+    vertex = np.stack([q1, np.zeros_like(q1), q3], axis=1)           # the vertices a, b, c
+    alpha = -np.pi + np.stack(angles, axis=1)
+    return _contiguous(p2, at, vertex, np.stack(sides, axis=1), np.cos(alpha), np.sin(alpha), nu)
+
+
+def _disp_fs_many(x, y, z, tris, nu):
+    """`_disp_fs_m` for unit slips and many triangles: `(n_tri, 3 slips, 3 ENU, npts)`.
+
+    `x, y, z` are points every triangle is evaluated at, `(npts,)`, or each triangle's own,
+    `(n_tri, npts)`; `nu` is one number or one for each triangle. Compiled when numba is available (`compiled`).
+    """
+    nu = np.broadcast_to(np.asarray(nu, dtype=float), (tris.shape[0],))
+    kernels = compiled()
+    if kernels is None:
+        return _disp_fs_many_numpy(x, y, z, tris, nu)
+    x, y, z = _contiguous(x, y, z)
+    n_tri, n_pts = tris.shape[0], x.shape[-1]
+    if x.ndim == 1:
+        x, y, z = x[None], y[None], z[None]
+    constants = _fs_arrays(tris, nu)
+    out = np.zeros((n_tri, 3, 3, n_pts))
+    run_blocks(lambda t0, t1, n0, n1: kernels.add_fs(x, y, z, *constants, t0, t1, n0, n1, out), n_tri, n_pts)
+    return out
+
+
+def _disp_fs_many_numpy(x, y, z, tris, nu):
+    """`_disp_fs_many` in numpy: the reference the compiled kernel is checked against."""
+    at, p2, q1, q3, (e13, e12, e23), angles = _fs_frame(tris)
+    vnorm, vstrike, vdip = at[:, 0], at[:, 1], at[:, 2]
+    pts = np.stack([x, y, z])
+    rel = (pts[None] if pts.ndim == 2 else np.moveaxis(pts, 1, 0)) - p2[:, :, None]      # (n_tri, 3, npts)
+    xt, yt, zt = np.moveaxis(np.einsum("tij,tjn->tin", at, rel), 1, 0)
+    a_ang, b_ang, c_ang = (angle[:, None] for angle in angles)
     trimode = _trimodefinder_many(yt, zt, xt, q1[:, 1:], np.zeros_like(q1[:, 1:]), q3[:, 1:])
     sign = np.where(trimode == -1, -1.0, 1.0)
     nu_c = nu[:, None]
@@ -397,12 +474,59 @@ def _trimodefinder_many(x, y, z, p1, p2, p3):
     return trimode
 
 
+#: The sides of a triangle, as pairs of its vertices.
+_SIDES = ((0, 1), (1, 2), (2, 0))
+
+
+def _har_burgers(tris):
+    """`(3 slips, n_tri, 3 ENU)`: each slip component's Burgers vector, for the harmonic part."""
+    vnorm, vstrike, vdip = _element_basis_many(tris, image=False)
+    return np.stack([vstrike, vdip, vnorm])
+
+
+def _side_frame(burgers, pa, pb):
+    """One side of each triangle: its angle to the vertical, whether it is vertical, its horizontal direction `(c, s)`
+    and extent, and the Burgers vectors `(b1, b2, b3)` in its frame, each `(3 slips, n_tri)`."""
+    side = pb - pa
+    length = np.linalg.norm(side, axis=1)
+    beta = np.arccos(np.clip(-side[:, 2] / length, -1.0, 1.0))
+    eps = np.finfo(float).eps
+    vertical = (np.abs(beta) < eps) | (np.abs(np.pi - beta) < eps)
+    horizontal = np.hypot(side[:, 0], side[:, 1])
+    safe = np.where(vertical, 1.0, horizontal)
+    c = np.where(vertical, 1.0, side[:, 0] / safe)
+    s = np.where(vertical, 0.0, side[:, 1] / safe)
+    b1 = c[None] * burgers[:, :, 0] + s[None] * burgers[:, :, 1]
+    b2 = s[None] * burgers[:, :, 0] - c[None] * burgers[:, :, 1]
+    b3 = -burgers[:, :, 2]
+    return beta, vertical, c, s, horizontal, side, (b1, b2, b3)
+
+
+def _har_arrays(tris, nu):
+    """The sides of each triangle as `_tde_numba.add_har` takes them."""
+    burgers = _har_burgers(tris)
+    n_tri = tris.shape[0]
+    vertical = np.zeros((n_tri, 3), dtype=bool)
+    c, s, horizontal, side_z, beta, pb_z = (np.zeros((n_tri, 3)) for _ in range(6))
+    pa = np.zeros((n_tri, 3, 3))
+    in_frame = np.zeros((n_tri, 3, 3, 3))                            # side, slip, component
+    trig = np.zeros((n_tri, 3, 2, 4))                                # side, configuration, (sin, cos, cot, tan half)
+    for k, (ia, ib) in enumerate(_SIDES):
+        beta[:, k], vertical[:, k], c[:, k], s[:, k], horizontal[:, k], side, b = \
+            _side_frame(burgers, tris[:, ia], tris[:, ib])
+        side_z[:, k], pa[:, k], pb_z[:, k] = side[:, 2], tris[:, ia], tris[:, ib, 2]
+        in_frame[:, k] = np.transpose(np.stack(b), (2, 1, 0))
+        for option, angle in enumerate((-np.pi + beta[:, k], beta[:, k])):
+            sin_b, cos_b = np.sin(angle), np.cos(angle)
+            trig[:, k, option] = np.stack([sin_b, cos_b, cos_b / sin_b, np.tan(angle / 2.0)], axis=1)
+    return (vertical, *_contiguous(c, s, horizontal, side_z, pa, pb_z, in_frame, beta, trig, nu))
+
+
 def _disp_har_func_many(x, y, z, tris, nu):
     """`_disp_har_func_m` for unit slips and many triangles: `(n_tri, 3 slips, 3 ENU, npts)`."""
-    vnorm, vstrike, vdip = _element_basis_many(tris, image=False)
-    burgers = np.stack([vstrike, vdip, vnorm])                        # (3 slips, n_tri, 3 ENU)
+    burgers = _har_burgers(tris)                                      # (3 slips, n_tri, 3 ENU)
     total = 0.0
-    for ia, ib in ((0, 1), (1, 2), (2, 0)):
+    for ia, ib in _SIDES:
         total = total + _ang_setup_fsc_many(x, y, z, burgers, tris[:, ia], tris[:, ib], nu)
     return total
 
@@ -414,21 +538,12 @@ def _ang_setup_fsc_many(x, y, z, burgers, pa, pb, nu):
     its horizontal direction: symmetric, so the same matrix maps both ways (which is why the
     scalar port's `column_stack` agrees with `TDdispHS.m`'s transposed matrix).
     """
-    side = pb - pa
-    length = np.linalg.norm(side, axis=1)
-    beta = np.arccos(np.clip(-side[:, 2] / length, -1.0, 1.0))
-    eps = np.finfo(float).eps
-    vertical = (np.abs(beta) < eps) | (np.abs(np.pi - beta) < eps)
-    horizontal = np.hypot(side[:, 0], side[:, 1])
-    safe = np.where(vertical, 1.0, horizontal)
-    c = np.where(vertical, 1.0, side[:, 0] / safe)[:, None]
-    s = np.where(vertical, 0.0, side[:, 1] / safe)[:, None]
+    beta, vertical, c, s, horizontal, side, b = _side_frame(burgers, pa, pb)
+    c, s = c[:, None], s[:, None]
     rx, ry, rz = x[None] - pa[:, 0, None], y[None] - pa[:, 1, None], z[None] - pa[:, 2, None]
     y1a, y2a, y3a = c * rx + s * ry, s * rx - c * ry, -rz
     y1b, y2b, y3b = y1a - horizontal[:, None], y2a, y3a + side[:, 2, None]
-    b1 = (c[None] * burgers[:, :, 0, None] + s[None] * burgers[:, :, 1, None])    # (3 slips, n_tri, 1)
-    b2 = (s[None] * burgers[:, :, 0, None] - c[None] * burgers[:, :, 1, None])
-    b3 = -burgers[:, :, 2, None]
+    b1, b2, b3 = (v[:, :, None] for v in b)                                        # (3 slips, n_tri, 1)
     beta_c = beta[:, None]
     angle = np.where(beta_c * y1a >= 0, -np.pi + beta_c, beta_c)                   # (n_tri, npts)
     nu_c = nu[:, None]
