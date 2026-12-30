@@ -16,6 +16,7 @@ from slipsolve import (CovarianceModel, DipSweep, FaultMesh, FaultTrace, HalfSpa
                        SlipInversion, dip_profile_offsets, geometry_key)
 from slipsolve.covariance import observation_covariance
 from slipsolve.evidence import pinned_nodes
+from slipsolve.inversion import resolve_boundary_ratio
 from slipsolve.mesh import _arc_length, _depth_levels
 from slipsolve.sweep import segment_breaks, segmented_layout
 from slipsolve.trace import dip_offset
@@ -132,6 +133,15 @@ def test_the_solver_matches_slipinversion(setup):
         smoothing=lam, **SOLVE)
     np.testing.assert_allclose(result["x"], model.x, atol=1e-5 * np.abs(model.x).max())
     assert result["rms"] == pytest.approx(model.rms_misfit, rel=1e-5)
+
+
+def test_data_weighted_by_their_noise_get_edge_rows_that_hold(setup):
+    trace, frame, obs, _ = setup
+    weighted = Observations(obs.ds.assign(weight=("obs", np.full(obs.n, 1.0 / 0.001))))
+    sweep = DipSweep(trace, weighted, frame=frame, segments=2, dips=GRID, **KW)
+    expected = resolve_boundary_ratio(SlipInversion(sweep.reference, weighted, basis="node"), None)
+    assert expected > 100.0
+    assert sweep.options["boundary_ratio"] == pytest.approx(expected, rel=1e-9)
 
 
 def test_a_rank_target_is_hit(setup):

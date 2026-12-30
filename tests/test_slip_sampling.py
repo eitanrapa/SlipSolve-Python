@@ -272,3 +272,24 @@ def test_concat_normalises_per_track_whatever_the_nesting():
         assert np.sum((w * 0.01) ** 2) == pytest.approx(1.0), "every track's total influence is one"
     raw = Observations.concat([flat, track("d", 10)], normalize="none")
     np.testing.assert_allclose(raw.ds["weight"].values[raw.track_mask("a")], 100.0, rtol=1e-12)
+
+
+def test_a_cell_average_is_modelled_as_an_average(trace, frame):
+    """Near the fault a cell's mean differs from the value at its centroid; the inversion models the mean."""
+    from slip_synthetic import forward_los_stack, tapered_slip
+
+    from slipsolve import FaultMesh, SlipInversion
+
+    mesh = FaultMesh.vertical(trace, frame, max_depth=15e3, edge_length=6e3)
+    truth = tapered_slip(mesh, peak=-2.0)
+    stack = forward_los_stack(mesh, truth, trace, frame, spacing=1000.0, half_y=40e3)
+    misfit, straddling = {}, {}
+    for quadrature in (True, False):
+        obs = Observations.from_los(stack, name="asc", frame=frame, trace=trace, rms_min=0.03, width_min=3000.0,
+                                    width_max=15000.0, exclude_within=1000.0, quadrature=quadrature)
+        residual = SlipInversion(mesh, obs).g @ truth - obs.ds["los"].values
+        # a cell that the trace runs through holds a jump, which a few points average less well
+        crosses = trace.distance(obs.ds["x"].values, obs.ds["y"].values, frame) < 0.75 * obs.ds["cell_size"].values
+        misfit[quadrature] = float(np.sqrt(np.mean(residual[~crosses] ** 2)))
+        straddling[quadrature] = float(np.sqrt(np.mean(residual[crosses] ** 2)))
+    assert misfit[True] < 0.2 * misfit[False] and straddling[True] < 0.5 * straddling[False], (misfit, straddling)

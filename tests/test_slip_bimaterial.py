@@ -551,12 +551,24 @@ def test_a_unit_contrast_is_the_plain_sweep(setup):
 
 
 def test_the_sweep_matches_a_scaled_inversion(setup):
-    """With a contrast, the sweep's matrix is the one `SlipInversion` builds with `Bimaterial`."""
+    """With a contrast, the sweep's matrix is the one `SlipInversion` builds with `Bimaterial`.
+
+    A sample whose cell straddles the contrast trace is the exception: the sweep
+    scales it by its centre's side, the engine each averaging point by its own.
+    """
     trace, frame, _, obs = setup
     contrast = RigidityContrast(trace, side="north", ratio=(2.0, 1.25), breaks=(60e3,), frame=frame)
     sweep = DipSweep(trace, obs, frame=frame, dips=(90.0,), **SWEEP, contrast=contrast)
     direct = SlipInversion(sweep.reference, obs, engine=Bimaterial(contrast), basis="node").g
-    np.testing.assert_allclose(sweep.design((90.0,)), direct, rtol=1e-10,
+    ds = obs.ds
+    one_sided = np.ones(obs.n, bool)
+    if "quad_w" in ds:
+        centre = contrast.observation_factor(ds["x"].values, ds["y"].values)
+        points = contrast.observation_factor(ds["quad_x"].values, ds["quad_y"].values)
+        points = points.reshape(ds["quad_x"].shape)
+        one_sided = np.all((points == centre[:, None]) | (ds["quad_w"].values == 0), axis=1)
+        assert one_sided.mean() > 0.8
+    np.testing.assert_allclose(sweep.design((90.0,))[one_sided], direct[one_sided], rtol=1e-10,
                                atol=1e-12 * np.abs(direct).max())
 
 

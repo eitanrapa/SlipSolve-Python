@@ -61,6 +61,15 @@ def recovery(setup):
     return mesh, truth, obs, inversion
 
 
+@pytest.fixture(scope="module")
+def point_recovery(recovery):
+    """`recovery` with each sample modelled at its centroid, not averaged over its cell: the problem that the solver
+    tests which pin numbers were set up on."""
+    mesh, truth, obs, _ = recovery
+    obs = Observations(obs.ds.drop_vars(["quad_x", "quad_y", "quad_w"]))
+    return mesh, truth, obs, SlipInversion(mesh, obs)
+
+
 # -- regularization ----------------------------------------------------------
 
 def test_smoothing_has_one_row_per_undirected_edge(setup):
@@ -320,7 +329,7 @@ def _count_matvecs(monkeypatch):
     return n
 
 
-def test_lsmr_tol_auto_is_the_default_and_cuts_work(recovery, monkeypatch):
+def test_lsmr_tol_auto_is_the_default_and_cuts_work(point_recovery, monkeypatch):
     """The default must be the adaptive inner tolerance, and must reduce work
     versus scipy's `None` -- for the same model.
 
@@ -335,7 +344,7 @@ def test_lsmr_tol_auto_is_the_default_and_cuts_work(recovery, monkeypatch):
     ends. Over a whole sweep it still comes out ahead. It is `"lsq_linear"`'s alone,
     so that solver is asked for by name: the default is the active set.
     """
-    _, _, _, inversion = recovery
+    _, _, _, inversion = point_recovery
     weights = (1.0, 0.3)
 
     n = _count_matvecs(monkeypatch)
@@ -449,7 +458,7 @@ def test_box_qp_is_the_bounded_minimiser():
     assert box_qp(N, g, lo, hi, x0=qp.x).nit == 1
 
 
-def test_active_set_is_the_exact_minimiser(setup, recovery):
+def test_active_set_is_the_exact_minimiser(setup, point_recovery):
     """The active-set answer is the minimiser; `lsq_linear` stops short of it.
 
     On this fixture, against BVLS on the stacked system, the active set agrees
@@ -458,7 +467,7 @@ def test_active_set_is_the_exact_minimiser(setup, recovery):
     and 3.1e-6 higher, though it reports convergence.
     """
     _, _, mesh = setup
-    _, _, obs, inversion = recovery
+    _, _, obs, inversion = point_recovery
     nodes = SlipInversion(mesh, obs, basis="node", ramp="quadratic")
     for inv, lam in ((inversion, 0.3), (nodes, 0.002)):
         got = inv.solve(smoothing=lam, polarity=(-1, 0, 0), method="active_set")
@@ -482,7 +491,7 @@ def test_active_set_agrees_with_lsq_linear(recovery, tmp_path):
     assert got.to_dataset().attrs["options"]["method"] == "active_set"
 
 
-def test_a_refused_active_set_answer_falls_back_to_lsq_linear(recovery, monkeypatch):
+def test_a_refused_active_set_answer_falls_back_to_lsq_linear(point_recovery, monkeypatch):
     """A cycling or badly conditioned active set: the dense solve on small problems, `lsq_linear` on big ones.
 
     Small (up to `EXACT_FALLBACK_MAX_PARAMS`): `"lsq_linear_dense"`, at the minimiser to
@@ -491,7 +500,7 @@ def test_a_refused_active_set_answer_falls_back_to_lsq_linear(recovery, monkeypa
     """
     import slipsolve.inversion as module
 
-    _, _, _, inversion = recovery
+    _, _, _, inversion = point_recovery
     ref = inversion.solve(smoothing=0.3, polarity=(-1, 0, 0), method="lsq_linear")
     exact = _bvls(inversion, 0.3)
 

@@ -31,8 +31,12 @@ plausible-looking model with a meaningless variance reduction -- so
 `SlipModel` carries the solver's status and refuses to pretend.
 """
 
+import copy
+import tempfile
 import warnings
+import zipfile
 from fnmatch import fnmatch
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -40,6 +44,7 @@ import scipy.sparse as sp
 from scipy.linalg import cho_factor, cho_solve, lapack, solve_triangular
 from scipy.optimize import lsq_linear
 from scipy.sparse.linalg import LinearOperator
+from scipy.spatial import cKDTree
 
 from .basis import make_basis
 from .greens import HalfSpaceTDE
@@ -54,12 +59,26 @@ from .regularize import (
     slip_bounds,
     zero_slip_boundary,  # noqa: F401  (public API, and used by callers)
 )
+from .sampling import cell_points
 
 
-def _blocked(projection):
-    """A basis projection applied to both the strike and dip halves."""
-    zero = sp.csr_matrix(projection.shape)
-    return sp.bmat([[projection, zero], [zero, projection]], format="csr")
+def _blocked(projection, components=2):
+    """A basis projection applied to each slip component's block."""
+    return sp.block_diag([projection] * int(components), format="csr")
+
+
+def _components(basis):
+    """How many slip components `basis` carries: strike and dip slip (2), or those and opening (3)."""
+    return int(getattr(basis, "n_components", 2))
+
+
+def shear_rows(inversion, smooth):
+    """The rows of `smooth` that smooth strike and dip slip: what a smoothing weight is divided by.
+
+    With opening the operator has a third block of rows. Dividing by the shear rows alone
+    keeps a weight meaning for strike and dip slip what it means without opening.
+    """
+    return smooth.shape[0] * 2 // _components(inversion.basis)
 
 
 def _surface_segments(mesh):
@@ -145,32 +164,123 @@ def _held_mask(basis, sides, pinned=None):
 def _boundary_rows(basis, sides, ratio, pinned=None):
     """Selection rows pulling the flagged boundary parameters, and any `pinned` ones, toward zero."""
     idx = np.nonzero(_held_mask(basis, sides, pinned))[0]
-    n = basis.n_basis
+    n, modes = basis.n_basis, _components(basis)
     if idx.size == 0:
-        return sp.csr_matrix((0, 2 * n))
-    cols = np.concatenate([idx, idx + n])
+        return sp.csr_matrix((0, modes * n))
+    cols = np.concatenate([idx + k * n for k in range(modes)])
     return sp.csr_matrix(
         (np.full(cols.size, float(ratio)), (np.arange(cols.size), cols)),
-        shape=(cols.size, 2 * n),
+        shape=(cols.size, modes * n),
     )
 
 
-def regularization_blocks(inversion, ss_ratio=1.0, ds_ratio=3.0, boundary_ratio=1.0,
-                          sides=("bottom", "left", "right"), smooth_weighting="uniform"):
+#: The smoothing weight where the data rows are not in units of their noise.
+DEFAULT_SMOOTHING = 0.3
+
+#: Data rows weighted by more than this (the median) are taken to be weighted by one over their noise.
+NOISE_WEIGHT = 10.0
+
+#: Cross-validation scores this fraction of the best above it are not told apart from it; the smoothest is taken.
+CV_TOLERANCE = 0.1
+
+
+def noise_weighted(inversion):
+    """Whether the data rows are in units of their noise: a covariance model, or weights of one over metres."""
+    return getattr(inversion, "covariance", None) is not None or float(np.median(inversion.w)) >= NOISE_WEIGHT
+
+
+def resolve_boundary_ratio(inversion, boundary_ratio):
+    """`boundary_ratio`, or for `None` its default: 1, except for rows in units of their noise. There a ratio of 1
+    holds nothing, and the default is 30 times the largest whitened response to a unit of slip. A mode with its own
+    `boundary_scale` keeps 1."""
+    if boundary_ratio is not None:
+        return float(boundary_ratio)
+    if inversion.boundary_scale != 1.0 or not noise_weighted(inversion):
+        return 1.0
+    g = inversion.whiten(inversion.g)
+    return 30.0 * float(np.sqrt(np.einsum("ij,ij->j", g, g).max()))
+
+
+def cross_validated_smoothing(inversion, **solve_kwargs):
+    """The strongest smoothing that predicts held-out blocks of data within `CV_TOLERANCE` of the best
+    (`slipsolve.resolution.blocked_cv_curve`), searched around the weight at which data and smoothing balance.
+    `solve_kwargs` are `solve`'s. The default of `solve` for data in units of their noise, where no fixed number
+    serves.
+
+    The minimum itself is not taken: a block held out next to the source is predicted poorly by any model, so the
+    curve is flat about its minimum and leans to the rough side of it, where slip and moment come out too large."""
+    from .resolution import blocked_cv_curve
+
+    smooth, _ = regularization_blocks(inversion, solve_kwargs.get("ss_ratio", 1.0), solve_kwargs.get("ds_ratio", 3.0),
+                                      0.0, solve_kwargs.get("sides", ("bottom", "left", "right")),
+                                      solve_kwargs.get("smooth_weighting", "uniform"))
+    balance = float(np.linalg.norm(inversion.whiten(inversion.g))
+                    / sp.linalg.norm(scale_smoothing(smooth, 1.0, shear_rows(inversion, smooth))))
+
+    def score(decades):
+        values = balance * np.logspace(*decades)
+        with warnings.catch_warnings():
+            # advice on choosing the folds, which a caller of `solve` does not do
+            warnings.filterwarnings("ignore", message="block width", category=RuntimeWarning)
+            curve = blocked_cv_curve(inversion, values, rank=False, **solve_kwargs)
+        name = "cv_rms_profiled" if "cv_rms_profiled" in curve else "cv_rms"
+        error = np.where(curve["converged"].values, curve[name].values, np.inf)
+        return values, error
+
+    def chosen(values, error):
+        # within the tolerance of the best score, and of what the best model gains over (almost) no slip at all, so
+        # that a flat curve, where no model predicts anything, does not end in no slip
+        order = np.argsort(values)
+        values, error = values[order], error[order]
+        best, none = error.min(), error[-1]
+        limit = best + CV_TOLERANCE * min(best, max(none - best, 0.0))
+        last = int(np.flatnonzero(error <= limit).max())
+        if last + 1 == values.size or not np.isfinite(error[last + 1]):
+            return float(values[last])
+        # where the curve crosses the limit, between the weights tried: the choice does not jump with their spacing
+        t = (limit - error[last]) / (error[last + 1] - error[last])
+        return float(values[last] * (values[last + 1] / values[last]) ** t)
+
+    try:
+        values, error = score((-2.0, 3.0, 11))
+        pick = chosen(values, error)
+        # Weaker weights matter only if the choice itself is near the weak end. Their solves are ill conditioned and
+        # very slow, so a best score there is not enough to look further.
+        low = int(np.argmin(error)) == 0 and pick <= values[2]
+        high = pick == values.max()
+        if low or high:                                      # the choice is beyond this range: look further out
+            more, extra = score((-5.0, -2.5, 6) if low else (3.5, 6.0, 6))
+            values, error = np.concatenate([values, more]), np.concatenate([error, extra])
+    except (ValueError, np.linalg.LinAlgError) as problem:
+        warnings.warn(f"the smoothing could not be cross-validated ({problem}); using {10 * balance:.3g}. Check it "
+                      "with l_curve or give smoothing=", RuntimeWarning, stacklevel=3)
+        return 10.0 * balance
+    return chosen(values, error)
+
+
+def regularization_blocks(inversion, ss_ratio=1.0, ds_ratio=3.0, boundary_ratio=None,
+                          sides=("bottom", "left", "right"), smooth_weighting="uniform", ts_ratio=None):
     """`(smooth, boundary)`: every regularisation row of a solve, padded for the nuisance columns.
 
     The one place these rows are assembled, so `SlipInversion.solve` and
     `slipsolve.resolution` cannot drift apart. `smooth` is unscaled
     (`slipsolve.regularize.scale_smoothing` applies the weight). `boundary` holds
     the rows no weight touches: the zero-slip edges and `SlipInversion.prior_rows`.
+
+    With opening, `ts_ratio` scales its smoothing block; `None` takes the inversion's own.
     """
+    if _components(inversion.basis) == 3:
+        ts_ratio = getattr(inversion, "ts_ratio", 1.0) if ts_ratio is None else ts_ratio
+    else:
+        ts_ratio = None
+    boundary_ratio = resolve_boundary_ratio(inversion, boundary_ratio)
     if inversion.basis.name == "element":
         smooth = neighbor_smoothing(inversion.mesh.neighbors, ss_ratio, ds_ratio,
-                                    weighting=smooth_weighting, mesh=inversion.mesh)
+                                    weighting=smooth_weighting, mesh=inversion.mesh, ts_ratio=ts_ratio)
     else:
         # A continuous field lives on the nodes, so neighbouring *elements* is
         # the wrong thing to difference; the surface Laplacian is the right one.
-        smooth = laplace_beltrami(inversion.mesh, ss_ratio, ds_ratio)
+        smooth = laplace_beltrami(inversion.mesh, ss_ratio, ds_ratio, ts_ratio=ts_ratio)
     boundary = _boundary_rows(inversion.basis, sides, boundary_ratio * inversion.boundary_scale,
                               getattr(inversion, "pinned", None))
     n_ramp = inversion.n_ramp
@@ -238,7 +348,44 @@ def obs_elevation(obs):
     return None if "elevation" not in obs.ds else np.asarray(obs.ds["elevation"].values, dtype=float)
 
 
-def assemble_design(engine, mesh, basis, points, elevation=None, step=TOPOGRAPHY_STEP):
+def source_distance(mesh, x, y, elevation=None):
+    """The distance (m) from each point of the free surface to the nearest node, edge middle or element centre of
+    `mesh`."""
+    vertices = np.asarray(mesh.vertices, dtype=float)
+    source = np.concatenate([vertices.reshape(-1, 3), (0.5 * (vertices + np.roll(vertices, 1, axis=1))).reshape(-1, 3),
+                             vertices.mean(axis=1)])
+    x = np.asarray(x, dtype=float).ravel()
+    z = np.zeros(x.size) if elevation is None else np.asarray(elevation, dtype=float).ravel()
+    return cKDTree(source).query(np.column_stack([x, np.asarray(y, dtype=float).ravel(), z]))[0]
+
+
+def _beside_trace(mesh, x, y, gap=1.0):
+    """`(x, y)` with any point within `gap` m of the fault's surface trace, where a dislocation is singular, moved
+    `2 gap` to one side of it. Points inside a cell, unlike observations, can fall there by chance."""
+    vertices = np.asarray(mesh.vertices, dtype=float)
+    top = np.abs(vertices[:, :, 2]) < 1e-3
+    edges = [np.stack([vertices[on, i, :2], vertices[on, j, :2]], axis=1)
+             for i, j in ((0, 1), (1, 2), (2, 0)) for on in [top[:, i] & top[:, j]]]
+    edges = np.concatenate(edges)
+    if not edges.size:
+        return x, y
+    start, along = edges[:, 0], edges[:, 1] - edges[:, 0]
+    length2 = np.maximum(np.sum(along ** 2, axis=1), 1e-12)
+    relative = np.column_stack([x, y])[:, None, :] - start[None]
+    t = np.clip(np.sum(relative * along, axis=2) / length2, 0.0, 1.0)
+    distance = np.linalg.norm(relative - t[:, :, None] * along, axis=2)
+    nearest = np.argmin(distance, axis=1)
+    on = distance[np.arange(nearest.size), nearest] < gap
+    if not on.any():
+        return x, y
+    normal = np.column_stack([-along[:, 1], along[:, 0]]) / np.sqrt(length2)[:, None]
+    x, y = np.array(x, dtype=float), np.array(y, dtype=float)
+    x[on] += 2.0 * gap * normal[nearest[on], 0]
+    y[on] += 2.0 * gap * normal[nearest[on], 1]
+    return x, y
+
+
+def assemble_design(engine, mesh, basis, points, elevation=None, step=TOPOGRAPHY_STEP, quadrature=None):
     """The Green's matrix of `mesh` in `basis` at `points` (`x, y, look_e, look_n, look_u`).
 
     An engine that can integrate a basis function directly is given the basis, so a
@@ -253,14 +400,32 @@ def assemble_design(engine, mesh, basis, points, elevation=None, step=TOPOGRAPHY
     the two levels around its elevation, which is exact on a level and second order between. A layered engine keeps
     its layers under the surface, so they move with it. An engine with its own way (`native_topography`, as the voxel
     engine) is handed the elevations; one whose structure would stay put (`supports_topography` false) is refused.
+
+    **Cell averages.** With `quadrature` (`slipsolve.sampling.cell_points`), each row is the average of the Green's
+    functions over that sample's points, with the sample's look vector and elevation, rather than their value at
+    `x, y`.
+
+    An engine with a free surface of its own (`own_surface`, as `TopographyTDE`) takes the heights from it and
+    `elevation` is not used.
     """
+    if getattr(engine, "own_surface", False):
+        elevation = None
+    if quadrature is not None:
+        rows = quadrature.rows
+        looks = [np.asarray(p, dtype=float).ravel()[rows] for p in points[2:]]
+        height = None if elevation is None else np.asarray(elevation, dtype=float).ravel()[rows]
+        x, y = _beside_trace(mesh, quadrature.x, quadrature.y)
+        if getattr(engine, "own_surface", False):            # averaged by the engine, before it solves for its surface
+            return _assemble(engine, mesh, basis, (x, y, *looks), average=quadrature)
+        return quadrature.average(assemble_design(engine, mesh, basis, (x, y, *looks), elevation=height, step=step))
     if elevation is None or not np.any(np.asarray(elevation, dtype=float)):
         return _assemble(engine, mesh, basis, points)
     if not getattr(engine, "supports_topography", True):
         raise NotImplementedError(f"{type(engine).__name__} holds structure that would not move with the fault, so the "
                                   "elevation shift does not apply to it yet")
     if getattr(engine, "native_topography", False):
-        return engine.los_matrix(mesh, *points, basis=basis, elevation=elevation, step=step)
+        return engine.los_matrix(mesh, *points, basis=basis, elevation=elevation, step=step,
+                                 **_mode_kwargs(basis))
     points = [np.asarray(p, dtype=float).ravel() for p in points]
     return _by_levels(elevation, step, points[0].size,
                       lambda depth, rows: _assemble(engine, mesh.lowered(depth), basis, [p[rows] for p in points]))
@@ -287,11 +452,18 @@ def _by_levels(elevation, step, n, evaluate):
     return out
 
 
-def _assemble(engine, mesh, basis, points):
+def _mode_kwargs(basis):
+    """The extra keyword an engine needs for `basis`'s components: `tensile=True` with opening."""
+    return {"tensile": True} if _components(basis) == 3 else {}
+
+
+def _assemble(engine, mesh, basis, points, **kwargs):
     if getattr(engine, "supports_basis", False):
-        return engine.los_matrix(mesh, *points, basis=basis)
-    element_g = engine.los_matrix(mesh, *points)
-    return element_g if basis.name == "element" else element_g @ _blocked(basis.projection())
+        return engine.los_matrix(mesh, *points, basis=basis, **_mode_kwargs(basis), **kwargs)
+    element_g = engine.los_matrix(mesh, *points, **_mode_kwargs(basis), **kwargs)
+    if basis.name == "element":
+        return element_g
+    return element_g @ _blocked(basis.projection(), _components(basis))
 
 
 def _projected_newton(N, g, lo, hi, fixed, x, max_iter):
@@ -543,6 +715,9 @@ METHODS = ("active_set", "lsq_linear_dense", "lsq_linear")
 #: The answer's relative error is bounded by about this times machine epsilon.
 ACTIVE_SET_MAX_COND = 1e12
 
+#: The default limits on opening, in metres, for an inversion with `tensile=True`.
+DEFAULT_OPENING = (-10.0, 10.0)
+
 #: Largest gradient an active-set answer may leave on a free parameter,
 #: relative to the largest gradient at zero slip.
 ACTIVE_SET_MAX_KKT = 1e-8
@@ -581,6 +756,9 @@ class SlipInversion:
     g : ndarray
         The Green's matrix, `(n_obs, n_slip)`: each sample's line-of-sight per unit slip of each
         parameter.
+    tensile : bool
+        Whether opening is solved for beside strike and dip slip. The parameters are then
+        ordered strike-slip, dip-slip, opening, each over every basis function.
     d : ndarray
         Each sample's observed line-of-sight, in metres, positive toward the sensor.
     w : ndarray
@@ -605,8 +783,17 @@ class SlipInversion:
 
     def __init__(self, mesh, obs, engine=None, ramp="none", basis="element",
                  velocity_model=None, covariance=None, sees=None, extra_columns=None,
-                 nuisance_prior=None, g=None, frame_looks=False):
+                 nuisance_prior=None, g=None, frame_looks=False, tensile=False, ts_ratio=1.0, averaging_mesh=None):
         """`engine` and `basis` choose the physics and the parameterization.
+
+        `tensile=True` adds an opening (tensile) dislocation to every element or node, for
+        dikes and sills, or to test whether a fault opened or closed as it slipped. Opening
+        is positive when the two faces move apart. It takes an engine that computes it
+        (`slipsolve.greens.HalfSpaceTDE` or `slipsolve.layered_tde.LayeredTDE`). The shear
+        parameters keep their meaning: the design matrix gains one block of columns after
+        them, and `solve` takes `opening=` limits for it. `ts_ratio` is the smoothing of
+        opening, relative to `ss_ratio` and `ds_ratio`. It is set here, not in `solve`, so
+        that the resolution and uncertainty tools see the same value.
 
         `ramp` adds unbounded per-track nuisance columns -- `"none"`,
         `"offset"`, `"linear"`, `"quadratic"` or `"cubic"`, or a
@@ -683,11 +870,26 @@ class SlipInversion:
         way: `SlipModel.forward` rotates the look vectors it is given, and its east and north,
         and `SlipModel.surface_displacement`'s, are geographic. With `g` given it records how
         `g` was built.
+
+        `averaging_mesh` decides how finely each sample's cell is averaged, by its distance from
+        the sample (`slipsolve.sampling.cell_points`); by default that is `mesh`. A dip sweep
+        passes its reference mesh, so that every geometry sees the cells alike.
         """
         self.mesh = mesh
         self.obs = obs
         self.engine = engine or HalfSpaceTDE()
-        self.basis = make_basis(mesh, basis)
+        self.tensile = bool(tensile)
+        if self.tensile and not getattr(self.engine, "supports_tensile", False):
+            raise ValueError(f"the {getattr(self.engine, 'name', type(self.engine).__name__)!r} engine does not "
+                             "compute opening; use HalfSpaceTDE, LayeredTDE or TopographyTDE for tensile=True")
+        if not float(ts_ratio) > 0:
+            raise ValueError(f"ts_ratio must be positive, got {ts_ratio!r}")
+        self.ts_ratio = float(ts_ratio)
+        basis = make_basis(mesh, basis)
+        if _components(basis) != (3 if self.tensile else 2):
+            basis = copy.copy(basis)                       # the caller's basis is theirs
+            basis.n_components = 3 if self.tensile else 2
+        self.basis = basis
         self.velocity_model = velocity_model
 
         if mesh.frame is not None and obs.ds.attrs.get("frame") is not None:
@@ -704,7 +906,13 @@ class SlipInversion:
             looks = (obs.frame_looks() if self.use_frame_looks
                      else (ds["look_e"].values, ds["look_n"].values, ds["look_u"].values))
             points = (ds["x"].values, ds["y"].values, *looks)
-            self.g = assemble_design(self.engine, mesh, self.basis, points, elevation=obs_elevation(obs))
+            near = mesh if averaging_mesh is None else averaging_mesh
+            quadrature = (cell_points(ds, source_distance(near, points[0], points[1], obs_elevation(obs)))
+                          if "quad_w" in ds else None)
+            if quadrature is not None and averaging_mesh is not None:    # a part of `near` must move the same points
+                quadrature.x, quadrature.y = _beside_trace(near, quadrature.x, quadrature.y)
+            self.g = assemble_design(self.engine, mesh, self.basis, points, elevation=obs_elevation(obs),
+                                     quadrature=quadrature)
         else:
             self.g = np.asarray(g, dtype=float)
             if self.g.shape != (obs.n, self.basis.n_param):
@@ -777,8 +985,8 @@ class SlipInversion:
             if not faults or min(faults) < 0 or max(faults) >= n_faults:
                 raise ValueError(f"sees[{name!r}] = {faults}: faults are 0..{n_faults - 1}")
             hidden = ~np.isin(labels, faults)
-            cols = np.concatenate([np.flatnonzero(hidden),
-                                   np.flatnonzero(hidden) + self.basis.n_basis])
+            cols = np.concatenate([np.flatnonzero(hidden) + k * self.basis.n_basis
+                                   for k in range(_components(self.basis))])
             rows = np.flatnonzero(track == str(name))
             self.g[np.ix_(rows, cols)] = 0.0
             recorded[str(name)] = faults
@@ -892,8 +1100,6 @@ class SlipInversion:
         than an hour of re-assembly. The copy shares `g` by reference; nothing
         writes to it.
         """
-        import copy
-
         other = copy.copy(self)
         other.ramp_kind = ramp_spec(kind)
         check_ramp_tracks(other.ramp_kind, self.obs.tracks)
@@ -902,13 +1108,22 @@ class SlipInversion:
         return other
 
     # -- solving -----------------------------------------------------------
-    def solve(self, smoothing=0.3, ss_ratio=1.0, ds_ratio=3.0,
-              boundary_ratio=1.0, sides=("bottom", "left", "right"),
+    def solve(self, smoothing=None, ss_ratio=1.0, ds_ratio=3.0,
+              boundary_ratio=None, sides=("bottom", "left", "right"),
               polarity=None, strike=(-10.0, 10.0), dip=(-10.0, 10.0),
               max_iter=DEFAULT_MAX_ITER, tol=1e-10,
               lsmr_tol=DEFAULT_LSMR_TOL, smooth_weighting="uniform", verbose=0,
-              method="active_set"):
+              method="active_set", opening=None):
         """Solve for slip at one smoothing weight; returns a `SlipModel`.
+
+        `smoothing=None` is `DEFAULT_SMOOTHING`, or for data in units of their noise (a covariance model, or weights
+        of one over the noise) the weight blocked cross-validation picks (`cross_validated_smoothing`): no fixed
+        number serves there. `boundary_ratio=None` is 1, or, again for data in units of their noise, a ratio large
+        enough to hold the edges (`resolve_boundary_ratio`).
+
+        On an inversion built with `tensile=True`, `opening` is the limits on opening, in
+        metres, `(-10, 10)` by default: `(0, 10)`, or a `polarity` of `(0, 0, 1)`, forbids
+        closing, as for a dike. Its smoothing is the inversion's `ts_ratio`.
 
         `method` is `"active_set"` (the default) or one of its fallbacks,
         `"lsq_linear_dense"` and `"lsq_linear"`; see `METHODS`. All solve the
@@ -931,9 +1146,21 @@ class SlipInversion:
         """
         if method not in METHODS:
             raise ValueError(f"method must be one of {METHODS}, got {method!r}")
+        if self.tensile:
+            opening = DEFAULT_OPENING if opening is None else opening
+        elif opening is not None:
+            raise ValueError("opening= needs an inversion built with tensile=True")
+        boundary_ratio = resolve_boundary_ratio(self, boundary_ratio)
+        if smoothing is None:
+            smoothing = DEFAULT_SMOOTHING
+            if self.boundary_scale == 1.0 and noise_weighted(self):
+                smoothing = cross_validated_smoothing(
+                    self, ss_ratio=ss_ratio, ds_ratio=ds_ratio, boundary_ratio=boundary_ratio, sides=sides,
+                    polarity=polarity, strike=strike, dip=dip, smooth_weighting=smooth_weighting,
+                    **({"opening": opening} if self.tensile else {}))
         smooth, boundary = regularization_blocks(self, ss_ratio, ds_ratio, boundary_ratio,
                                                  sides, smooth_weighting)
-        lo, hi = slip_bounds(self.basis.n_basis, strike, dip, polarity)
+        lo, hi = slip_bounds(self.basis.n_basis, strike, dip, polarity, opening=opening)
 
         if self.n_ramp:
             # Nuisance columns are unbounded and unregularized (unless a prior was
@@ -942,7 +1169,7 @@ class SlipInversion:
             lo = np.concatenate([lo, np.full(self.n_ramp, -np.inf)])
             hi = np.concatenate([hi, np.full(self.n_ramp, np.inf)])
 
-        scaled_smooth = scale_smoothing(smooth, smoothing)
+        scaled_smooth = scale_smoothing(smooth, smoothing, shear_rows(self, smooth))
 
         result = None
         if method == "active_set":
@@ -960,12 +1187,16 @@ class SlipInversion:
             result = self._solve_lsq(scaled_smooth, boundary, lo, hi, max_iter,
                                      tol, lsmr_tol, verbose)
 
+        tensile_options = ({"tensile": True, "ts_ratio": float(self.ts_ratio),
+                            "opening": [np.asarray(v, dtype=float).tolist() for v in opening]}
+                           if self.tensile else {})
         return self._model(
             result.x, result,
             smoothing=(float(smoothing) if np.ndim(smoothing) == 0
                        else np.asarray(smoothing, dtype=float)),
             smooth_matrix=smooth,
             options={
+                **tensile_options,
                 "ss_ratio": float(ss_ratio), "ds_ratio": float(ds_ratio),
                 "boundary_ratio": float(boundary_ratio), "sides": list(sides),
                 "polarity": None if polarity is None else list(polarity),
@@ -985,6 +1216,9 @@ class SlipInversion:
                 # Carried so a saved model keeps its rigidity contrast: the moment
                 # uses it, and a reloaded half-space model forwards through it.
                 "bimaterial": (self.engine.describe() if hasattr(self.engine, "describe")
+                               else None),
+                # A topography engine's surface, so a reloaded model predicts on the same ground.
+                "topography": (self.engine.description() if getattr(self.engine, "own_surface", False)
                                else None),
                 # Which faults each track was allowed to see; None = all of them.
                 "sees": getattr(self, "sees", None),
@@ -1146,7 +1380,7 @@ class SlipInversion:
             rows.append((model.rms_misfit, model.roughness, model.variance_reduction,
                          model.max_slip, model.moment_magnitude,
                          int(model.result.nit), int(model.result.status),
-                         bool(model.converged)))
+                         bool(model.converged), model.max_opening))
 
         rows = np.array(rows, dtype=float)
         ds = xr.Dataset(
@@ -1162,6 +1396,8 @@ class SlipInversion:
             },
             coords={"smoothing": values},
         )
+        if self.tensile:
+            ds["max_opening"] = ("smoothing", rows[:, 8])
         ds.attrs["n_observations"] = self.obs.n
         ds.attrs["n_parameters"] = self.n_param
         return ds, models
@@ -1210,6 +1446,9 @@ class SlipModel:
         left-lateral.
     dip_slip : ndarray
         Dip-slip of each basis function, in metres; see the conventions page for its sign.
+    opening : ndarray
+        Opening of each basis function, in metres, positive when the faces move apart;
+        zero unless the inversion was built with `tensile=True`.
     ramp : ndarray
         The fitted nuisance coefficients, in the order of `ramp_labels`.
     ramp_labels : list of str
@@ -1221,7 +1460,7 @@ class SlipModel:
     residual : ndarray
         Observed minus modelled.
     x : ndarray
-        The whole solution: strike-slip, dip-slip, then the ramp.
+        The whole solution: strike-slip, dip-slip, opening if any, then the ramp.
     smoothing : float or ndarray
         The smoothing weight it was solved with.
     options : dict
@@ -1252,7 +1491,7 @@ class SlipModel:
         n = self.basis.n_basis
         self.strike_slip = self.x[:n]
         self.dip_slip = self.x[n:2 * n]
-        self.ramp = self.x[2 * n:]
+        self.ramp = self.x[_components(self.basis) * n:]
         self.ramp_labels = inversion.ramp_labels
 
         design = (np.hstack([inversion.g, inversion.ramp])
@@ -1369,8 +1608,19 @@ class SlipModel:
         return float(np.sqrt(np.mean(v ** 2))) if v.size else 0.0
 
     @property
+    def tensile(self):
+        """Whether opening was solved for."""
+        return _components(self.basis) == 3
+
+    @property
+    def opening(self):
+        """Opening of each basis function, in metres, positive apart; zeros without `tensile`."""
+        n = self.basis.n_basis
+        return self.x[2 * n:3 * n] if self.tensile else np.zeros(n)
+
+    @property
     def slip_magnitude(self):
-        """`hypot(strike_slip, dip_slip)` for each basis function, in metres."""
+        """`hypot(strike_slip, dip_slip)` for each basis function, in metres: shear slip, not opening."""
         return np.hypot(self.strike_slip, self.dip_slip)
 
     @property
@@ -1378,8 +1628,25 @@ class SlipModel:
         """The largest `slip_magnitude`, in metres."""
         return float(self.slip_magnitude.max())
 
+    @property
+    def max_opening(self):
+        """The opening of largest size, in metres, with its sign; 0 without `tensile`."""
+        values = self.opening
+        return float(values[np.argmax(np.abs(values))])
+
+    @property
+    def opening_volume(self):
+        """`integral(opening) dA`, the volume the faces moved apart by, in cubic metres.
+
+        Signed: closing counts against opening. Zero without `tensile`. `moment` and
+        `moment_magnitude` are of the shear slip alone and do not include it.
+        """
+        return float(np.sum(self.basis.lumped_areas() * self.opening))
+
     def moment(self, shear_modulus=None, rule="integrated", order=MOMENT_ORDER):
         """Scalar seismic moment, `integral(mu * |slip|) dA`, in newton-metres.
+
+        The moment of the shear slip; opening is reported as `opening_volume`.
 
         `shear_modulus` may be a scalar, one value per parameter, or a
         `slipsolve.crust.VelocityModel`; `None` takes the inversion's own
@@ -1584,6 +1851,17 @@ class SlipModel:
                                 self.basis.element_values(self.dip_slip)])
 
     @property
+    def element_opening(self):
+        """Opening per element, `(n_elements,)`, whatever the basis; zeros without `tensile`."""
+        return self.basis.element_values(self.opening)
+
+    def _element_modes(self):
+        """`element_slip`, with a third column of opening when there is one: what an engine forwards."""
+        if not self.tensile:
+            return self.element_slip
+        return np.column_stack([self.element_slip, self.element_opening])
+
+    @property
     def frame_rotated(self):
         """Whether the model was solved with look vectors rotated into its frame's axes (`frame_looks`)."""
         return bool((getattr(self, "options", None) or {}).get("frame_looks", False))
@@ -1602,10 +1880,10 @@ class SlipModel:
             look = frame_looks(self.mesh.frame, np.ravel(x), np.ravel(y), *(np.ravel(v) for v in look))
         if getattr(self._inversion, "exact_basis", False):
             # The engine assembled in the basis, so hand it the coefficients.
-            out = engine.forward(self.mesh, self.x[:2 * self.basis.n_basis],
+            out = engine.forward(self.mesh, self.x[:_components(self.basis) * self.basis.n_basis],
                                  x, y, look=look, basis=self.basis)
         else:
-            out = engine.forward(self.mesh, self.element_slip, x, y, look=look)
+            out = engine.forward(self.mesh, self._element_modes(), x, y, look=look)
         if rotated and look is None:
             from .sampling import geographic_enu
 
@@ -1634,7 +1912,7 @@ class SlipModel:
         footprint would ask for gigabytes of it. The block never materialises
         more than a few tens of megabytes.
 
-        It forwards `element_slip`, each element's mean slip, even where
+        It forwards `element_slip` (and `element_opening`), each element's mean, even where
         `forward` would use the nodal tents.
 
         Grid points on the fault trace are a genuine singularity, so points within
@@ -1675,7 +1953,7 @@ class SlipModel:
         for start in range(0, index.size, int(block)):
             at = index[start:start + int(block)]
             flat[at] = self._inversion.engine.forward(
-                self.mesh, self.element_slip, xx.ravel()[at], yy.ravel()[at])
+                self.mesh, self._element_modes(), xx.ravel()[at], yy.ravel()[at])
         if self.frame_rotated:
             # Solved with rotated look vectors: east and north are geographic, not the frame's x and y.
             from .sampling import geographic_enu
@@ -1758,6 +2036,10 @@ class SlipModel:
             data["lon"] = ("element", np.asarray(lon))
             data["lat"] = ("element", np.asarray(lat))
 
+        if self.tensile:
+            data["opening"] = ("element", self.element_opening)
+            data["coefficient_opening"] = ("basis", self.opening)
+
         ds = xr.Dataset(data)
         ds.attrs.update(
             smoothing=self.smoothing,
@@ -1775,6 +2057,8 @@ class SlipModel:
             basis=self.basis.name,
             options=self.options,
         )
+        if self.tensile:
+            ds.attrs.update(max_opening=self.max_opening, opening_volume=self.opening_volume)
         if self.ramp_labels:
             ds.attrs["ramp"] = dict(zip(self.ramp_labels, self.ramp.tolist()))
         return ds
@@ -1839,21 +2123,30 @@ class SlipModel:
         if self.basis.name == "node":
             return np.column_stack([self.strike_slip, self.dip_slip])
 
+        element = self.element_slip
+        return np.column_stack([self._scatter(element[:, i]) for i in (0, 1)])
+
+    def nodal_opening(self):
+        """`(n_nodes,)` opening at the mesh's nodes, as `nodal_slip` gives slip."""
+        if self.basis.name == "node":
+            return np.array(self.opening, dtype=float)
+        return self._scatter(self.element_opening)
+
+    def _scatter(self, element):
+        """A per-element field onto the nodes, area-weighted (`nodal_slip`)."""
         from .basis import NodeBasis
 
         nodal = NodeBasis(self.mesh)
-        scatter, lumped = nodal.projection().T, nodal.lumped_areas()
-        element = self.element_slip
-        return np.column_stack([
-            (scatter @ (self.mesh.areas * element[:, i])) / lumped for i in (0, 1)
-        ])
+        return (nodal.projection().T @ (self.mesh.areas * element)) / nodal.lumped_areas()
 
     def to_text(self, path, shear_modulus=None):
         """Write the reference implementation's ten-column element table.
 
         `element_id lon lat depth_m strike_deg dip_deg strike_slip_m dip_slip_m
         area_m2 shear_modulus_pa` -- the format of SlipSolve's
-        `simple_triangular_model.txt`, so downstream GMT scripts work unchanged.
+        `simple_triangular_model.txt`, so downstream GMT scripts work unchanged. A
+        model with opening adds an eleventh column, `opening_m`, after them, and one
+        of several faults (`FaultMesh.join`) a last column, `fault`: 1, 2, ... in order.
 
         Column 10 is the rigidity the inversion's own velocity model gives at each
         element's centroid depth, or 30 GPa if it had none -- the rigidity actually
@@ -1877,6 +2170,13 @@ class SlipModel:
         ])
         header = ("element_id\tlongitude_deg\tlatitude_deg\tdepth_m\tstrike_deg\t"
                   "dip_deg\tstrike_slip_m\tdip_slip_m\tarea_m2\tshear_modulus_pa")
+        if self.tensile:
+            table = np.column_stack([table, self.element_opening])
+            header += "\topening_m"
+        sheets = self.mesh.sheets()
+        if len(sheets) > 1:
+            table = np.column_stack([table, np.repeat(np.arange(1, len(sheets) + 1), [f.n_elements for f in sheets])])
+            header += "\tfault"
         np.savetxt(path, table, delimiter="\t", header=header, comments="")
         return path
 
@@ -1938,16 +2238,20 @@ class SlipModel:
             self.mesh.params[:, 0], slip[:, 0], slip[:, 1],
             nodal.lumped_areas(), mu,
         ])
+        node_header = ("node_id\tlongitude_deg\tlatitude_deg\tdepth_m\t"
+                       "along_strike_m\tstrike_slip_m\tdip_slip_m\tarea_m2\t"
+                       "shear_modulus_pa")
+        if self.tensile:
+            node_table = np.column_stack([node_table, self.nodal_opening()])
+            node_header += "\topening_m"
         node_path = outdir / "vert_nodes.txt"
         # `node_id` as an integer, the rest at numpy's default precision: these two
         # files are joined on their id columns, so an id that reads back as
         # 1.000000000000000000e+00 in one and 1 in the other is a trap for anything
         # matching them as text.
         np.savetxt(node_path, node_table, delimiter="\t", comments="",
-                   fmt=["%d"] + ["%.18e"] * 8,
-                   header=("node_id\tlongitude_deg\tlatitude_deg\tdepth_m\t"
-                           "along_strike_m\tstrike_slip_m\tdip_slip_m\tarea_m2\t"
-                           "shear_modulus_pa"))
+                   fmt=["%d"] + ["%.18e"] * (node_table.shape[1] - 1),
+                   header=node_header)
 
         # Integer format: a connectivity index written as 1.000000000000000000e+00
         # is read back as a float by every consumer and silently indexes nothing.
@@ -1997,7 +2301,7 @@ class SlipModel:
         solved model needs it. A loaded model therefore cannot be re-solved at a
         new smoothing weight; rebuild the `SlipInversion` for that.
         """
-        import zarr
+        from ._geo import zarr_write_kwargs
 
         path = str(path)
         model = self.to_dataset()
@@ -2013,27 +2317,31 @@ class SlipModel:
         # Zarr has no object dtype; track names ride as fixed-width text.
         obs["track"] = obs["track"].astype(str)
 
-        store = zarr.ZipStore(path, mode="w")
-        try:
-            model.to_zarr(store, group="model", mode="w", consolidated=False)
-            self.mesh.to_dataset().to_zarr(
-                store, group="mesh", mode="a", consolidated=False)
-            obs.to_zarr(store, group="observations", mode="a", consolidated=False)
-        finally:
-            store.close()
+        # Written to a scratch directory and zipped afterwards: a zip cannot rewrite a member, so writing
+        # straight into a ZipStore leaves duplicate metadata entries (zarr 3 warns about each one).
+        options = dict(consolidated=False, **zarr_write_kwargs())
+        with tempfile.TemporaryDirectory() as scratch:
+            model.to_zarr(scratch, group="model", mode="w", **options)
+            self.mesh.to_dataset().to_zarr(scratch, group="mesh", mode="a", **options)
+            obs.to_zarr(scratch, group="observations", mode="a", **options)
+            # Stored, not deflated: the chunks are already compressed. This is what `ZipStore` reads.
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+                for file in sorted(Path(scratch).rglob("*")):
+                    if file.is_file():
+                        archive.write(file, file.relative_to(scratch).as_posix())
         return path
 
     @classmethod
     def load(cls, path):
         """Read back a model written by `save`."""
         import xarray as xr
-        import zarr
+        from zarr.storage import ZipStore
 
         from .mesh import FaultMesh
         from .sampling import Observations
 
         path = str(path)
-        store = zarr.ZipStore(path, mode="r")
+        store = ZipStore(path, mode="r")
         try:
             model = xr.open_zarr(store, group="model", consolidated=False).load()
             mesh = FaultMesh.from_dataset(
@@ -2062,10 +2370,12 @@ class SlipModel:
         self.ramp_labels = [str(s) for s in model.attrs.get("ramp_labels", [])]
 
         self.basis = make_basis(mesh, str(model.attrs.get("basis", "element")))
+        if options.get("tensile"):
+            self.basis.n_components = 3
         n = self.basis.n_basis
         self.strike_slip = self.x[:n]
         self.dip_slip = self.x[n:2 * n]
-        self.ramp = self.x[2 * n:]
+        self.ramp = self.x[_components(self.basis) * n:]
         self.data = np.asarray(model["data"].values, dtype=float)
         self.prediction = np.asarray(model["prediction"].values, dtype=float)
         # Recomputed rather than read back: it is a pure function of the two
@@ -2075,12 +2385,13 @@ class SlipModel:
 
         # The smoothing operator is a pure function of the mesh and the options,
         # so `roughness` is recoverable exactly without storing a sparse matrix.
+        ts_ratio = options.get("ts_ratio") if options.get("tensile") else None
         smooth = (neighbor_smoothing(mesh.neighbors, options["ss_ratio"],
                                      options["ds_ratio"],
                                      weighting=options.get("smooth_weighting", "uniform"),
-                                     mesh=mesh)
+                                     mesh=mesh, ts_ratio=ts_ratio)
                   if self.basis.name == "element"
-                  else laplace_beltrami(mesh, options["ss_ratio"], options["ds_ratio"]))
+                  else laplace_beltrami(mesh, options["ss_ratio"], options["ds_ratio"], ts_ratio=ts_ratio))
         n_ramp = self.ramp.size
         if n_ramp:
             smooth = sp.hstack([smooth, sp.csr_matrix((smooth.shape[0], n_ramp))],
@@ -2101,6 +2412,10 @@ class SlipModel:
 
             # A contrast round the closed-form engine is pure arithmetic: rebuild it.
             engine = Bimaterial.from_description(described, HalfSpaceTDE(nu))
+        elif options.get("topography"):
+            from .topography import TopographyTDE
+
+            engine = TopographyTDE.from_description(options["topography"])
         elif engine_name == HalfSpaceTDE.name:
             engine = HalfSpaceTDE(nu)
         else:
@@ -2122,6 +2437,7 @@ class SlipModel:
 
     def __repr__(self):
         flag = "" if self.converged else " UNCONVERGED"
+        opening = f"max_opening={self.max_opening:.2f}m " if self.tensile else ""
         return (f"<SlipModel VR={self.variance_reduction:.1f}% "
-                f"max_slip={self.max_slip:.2f}m Mw={self.moment_magnitude:.2f} "
+                f"max_slip={self.max_slip:.2f}m {opening}Mw={self.moment_magnitude:.2f} "
                 f"roughness={self.roughness:.3g}{flag}>")

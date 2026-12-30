@@ -99,6 +99,10 @@ of its valid pixels, with the look vector averaged over the same pixels and
 renormalised. Cells with less than `min_valid_fraction` of valid pixels are
 dropped.
 
+The inversions model each sample as the mean of its cell, not its value at a point: for cells
+close to the source they average the Green's functions over 4 or 16 points. `quadrature=False`
+treats every sample as a point.
+
 `exclude_within` drops samples closer than that distance to the trace. It is
 required in practice: a dislocation solution is singular on the fault, and a
 sample on the trace gives a non-finite Green's function, which the inversion

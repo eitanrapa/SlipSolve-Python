@@ -64,6 +64,14 @@ def test_weight_and_rank_invert_each_other(problem):
         system.lam_for_rank(1e6)
 
 
+def test_rank_holds_where_the_normal_matrix_cannot_be_factorised(problem):
+    """`lam_for_rank` brackets with a weight of 1e10, where the normal matrix's condition number passes 1/eps."""
+    system = NormalSystem(problem[0], **SOLVE)
+    limit = system.rank(1e6)
+    for lam in (1e8, 1e10, 1e12):
+        assert system.rank(lam) == pytest.approx(limit, abs=1e-6)
+
+
 def test_a_full_covariance_is_refused(problem):
     inv, _, _ = problem
     inv._chol = {"asc": None}

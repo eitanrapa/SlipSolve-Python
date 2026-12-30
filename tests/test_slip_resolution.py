@@ -933,9 +933,10 @@ def test_a_target_per_component_equalises_each_component(epic_setup):
     n = inversion.basis.n_basis
     free = ~R._epic_held(inversion, 1.0, _SIDES)
     dip = np.arange(2 * n) >= n
-    weights = R.epic_prior(inversion, (0.6, 0.45))
+    # Small enough to be reachable next to the edges, which the default for data with a noise model holds firmly.
+    weights = R.epic_prior(inversion, (0.2, 0.15))
     sd = R.posterior_covariance(inversion, weights, kind="posterior")[:2 * n]
-    for part, target in ((free & ~dip, 0.6), (free & dip, 0.45)):
+    for part, target in ((free & ~dip, 0.2), (free & dip, 0.15)):
         assert np.abs(sd[part] - target).max() / target <= R.EPIC_UNIFORMITY_TOLERANCE
     target = _epic_window(inversion)
     np.testing.assert_allclose(R.epic_prior(inversion, (target, target)),

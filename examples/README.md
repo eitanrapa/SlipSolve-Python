@@ -1,5 +1,9 @@
 # Examples
 
+To run the whole inversion from the data alone, on synthetic data or your own, start with
+[`full_inversion`](full_inversion/); [`synthetic_geometry`](synthetic_geometry/) shows the trace and curved dip steps
+by themselves. Neither downloads anything.
+
 Three earthquakes solved end to end from public data with slipsolve's production recipe (`slipsolve.production`):
 the slip models shown at <https://eitanrapa.github.io/research/slip-models/>. Each folder downloads its own data,
 checks it against the checksums of the files we used, runs the inversion and draws the result. Its README describes
@@ -18,7 +22,7 @@ Each one runs the same way, in its own folder:
 
     python get_data.py              # download the data and check it
     python run.py                   # the inversion, into runs/prod/ (run.log there follows it)
-    python plot_slip.py runs/prod   # the slip (Türkiye: plot_slip_map.py)
+    python plot_slip.py runs/prod   # the slip, and a 3-D view (Türkiye: plot_slip_map.py)
 
 They need slipsolve from this repository: `pip install -e .` in a clone, or
 `pip install "slipsolve-python @ git+https://github.com/eitanrapa/SlipSolve-Python.git"`. Its dependencies cover the

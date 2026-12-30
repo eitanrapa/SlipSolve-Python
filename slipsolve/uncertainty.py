@@ -40,7 +40,7 @@ import numpy as np
 
 from .calibrate import recovery_score
 from .covariance import covariance_blocks, whitening_factors
-from .inversion import ACTIVE_SET_MAX_KKT, box_qp, prior_target, regularization_blocks
+from .inversion import ACTIVE_SET_MAX_KKT, box_qp, prior_target, regularization_blocks, shear_rows
 from .regularize import scale_smoothing, slip_bounds
 from .resolution import weighted_design
 
@@ -69,13 +69,15 @@ class _Repeat:
         self.inversion = inversion
         smooth, boundary = regularization_blocks(inversion, options["ss_ratio"], options["ds_ratio"],
                                                  options["boundary_ratio"], tuple(options["sides"]),
-                                                 options.get("smooth_weighting", "uniform"))
-        scaled = scale_smoothing(smooth, model.smoothing if smoothing is None else smoothing)
+                                                 options.get("smooth_weighting", "uniform"), options.get("ts_ratio"))
+        scaled = scale_smoothing(smooth, model.smoothing if smoothing is None else smoothing,
+                                 shear_rows(inversion, smooth))
         block = inversion._data_block()
         self.total = block.normal + (scaled.T @ scaled + boundary.T @ boundary).toarray()
         self.prior_rhs = boundary.T @ prior_target(inversion, boundary)     # a prior's mean, as `solve` has it
         self.weighted = weighted_design(inversion)
-        lo, hi = slip_bounds(inversion.basis.n_basis, options["strike"], options["dip"], options["polarity"])
+        lo, hi = slip_bounds(inversion.basis.n_basis, options["strike"], options["dip"], options["polarity"],
+                             opening=options.get("opening"))
         self.lo = np.concatenate([lo, np.full(inversion.n_ramp, -np.inf)])
         self.hi = np.concatenate([hi, np.full(inversion.n_ramp, np.inf)])
         self.max_iter = int(options["max_iter"])
@@ -161,7 +163,7 @@ def with_solution(model, x, long_term=None):
     x = np.asarray(x, dtype=float)
     n = model.basis.n_basis
     out.x = x
-    out.strike_slip, out.dip_slip, out.ramp = x[:n], x[n:2 * n], x[2 * n:]
+    out.strike_slip, out.dip_slip, out.ramp = x[:n], x[n:2 * n], x[model.basis.n_param:]
     if long_term is not None:
         out.long_term_slip = long_term
     return out

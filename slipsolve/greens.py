@@ -9,7 +9,10 @@ least-squares problem and not an optimisation over forward models.
 Parameters are ordered `[strike-slip on every element, dip-slip on every
 element]`, so a design matrix has `2 * n_elements` columns; that block layout
 is what the smoothing operator and the bound vectors in
-`slipsolve.regularize` assume.
+`slipsolve.regularize` assume. With opening (tensile) dislocations
+(`tensile=True`) a third block follows, opening on every element, and the
+matrix has `3 * n_elements` columns. Opening is positive when the two faces
+move apart.
 
 The engine is deliberately split from the projection. `displacement` returns
 east/north/up, and only `project_los` knows about a satellite -- so the
@@ -27,8 +30,10 @@ import numpy as np
 from ._tde import tde_disp_hs, tde_disp_hs_unit_many  # noqa: F401  (tde_disp_hs: kept for importers)
 
 
-#: Bytes of triangle fields `HalfSpaceTDE` holds at once (it evaluates elements in chunks of this size).
-CHUNK_BYTES = 200e6
+#: Bytes of triangle fields `HalfSpaceTDE` holds at once (it evaluates elements in chunks of this size). The working
+#: arrays are about ten times as large, on each thread that assembles: a large chunk costs memory and, out of the
+#: processor's cache, time as well.
+CHUNK_BYTES = 2e6
 
 
 def _element_fields(mesh, x, y, z, nu):
@@ -51,12 +56,16 @@ class HalfSpaceTDE:
     """
 
     name = "half_space_tde"
+    #: `los_matrix` and `displacement` give opening columns with `tensile=True`.
+    supports_tensile = True
 
     def __init__(self, nu=0.25):
         self.nu = float(nu)
 
-    def displacement(self, mesh, x, y, z=None):
+    def displacement(self, mesh, x, y, z=None, tensile=False):
         """ENU displacement per unit slip, shape `(npts, 3, 2 * n_elements)`.
+
+        With `tensile`, `3 * n_elements` columns: opening follows strike and dip slip.
 
         Memory-hungry by construction -- three components times every parameter.
         Use `los_matrix` for an inversion, which never materialises the
@@ -64,16 +73,17 @@ class HalfSpaceTDE:
         """
         x, y, z = _as_points(x, y, z)
         n = mesh.n_elements
-        out = np.zeros((x.size, 3, 2 * n))
+        modes = 3 if tensile else 2
+        out = np.zeros((x.size, 3, modes * n))
         for chunk, unit in _element_fields(mesh, x, y, z, self.nu):
-            # unit: (elements, slip, component, points); columns are strike slip then dip slip.
-            out[:, :, chunk] = np.transpose(unit[:, 0], (2, 1, 0))
-            out[:, :, n + chunk] = np.transpose(unit[:, 1], (2, 1, 0))
+            # unit: (elements, slip, component, points); columns are strike slip, dip slip, then opening.
+            for mode in range(modes):
+                out[:, :, mode * n + chunk] = np.transpose(unit[:, mode], (2, 1, 0))
         _require_finite(out, mesh, x, y, z)
         return out
 
-    def los_matrix(self, mesh, x, y, look_e, look_n, look_u, z=None):
-        """Line-of-sight design matrix, shape `(npts, 2 * n_elements)`.
+    def los_matrix(self, mesh, x, y, look_e, look_n, look_u, z=None, tensile=False):
+        """Line-of-sight design matrix, shape `(npts, 2 * n_elements)`, or `3 * n_elements` with `tensile`.
 
         Each element's ENU response is projected onto that observation's own look
         vector as it is computed, so the `(npts, 3)` intermediate is transient
@@ -87,12 +97,13 @@ class HalfSpaceTDE:
             raise ValueError("Look-vector components must match the observation count")
 
         n = mesh.n_elements
-        g = np.zeros((x.size, 2 * n))
+        modes = 3 if tensile else 2
+        g = np.zeros((x.size, modes * n))
         look = np.stack([look_e, look_n, look_u])
         for chunk, unit in _element_fields(mesh, x, y, z, self.nu):
-            projected = np.einsum("esct,ct->est", unit[:, :2], look)        # (elements, slip, points)
-            g[:, chunk] = projected[:, 0].T
-            g[:, n + chunk] = projected[:, 1].T
+            projected = np.einsum("esct,ct->est", unit[:, :modes], look)        # (elements, slip, points)
+            for mode in range(modes):
+                g[:, mode * n + chunk] = projected[:, mode].T
         _require_finite(g, mesh, x, y, z)
         return g
 
@@ -100,20 +111,33 @@ class HalfSpaceTDE:
         """Displacement produced by a given slip model.
 
         `slip` is either the `2 * n_elements` parameter vector or an
-        `(n_elements, 2)` array of `(strike_slip, dip_slip)`. With `look`
+        `(n_elements, 2)` array of `(strike_slip, dip_slip)`; with opening,
+        `3 * n_elements` or `(n_elements, 3)`. With `look`
         as a 3-tuple of arrays the result is scalar line-of-sight; without it,
         ENU of shape `(npts, 3)`.
         """
-        slip = np.asarray(slip, dtype=float)
-        if slip.ndim == 2:
-            slip = np.concatenate([slip[:, 0], slip[:, 1]])
-        if slip.size != 2 * mesh.n_elements:
-            raise ValueError(
-                f"slip has {slip.size} values; expected {2 * mesh.n_elements}"
-            )
+        slip, tensile = _slip_vector(slip, mesh.n_elements)
+        kwargs = {"tensile": True} if tensile else {}
         if look is None:
-            return self.displacement(mesh, x, y, z) @ slip
-        return self.los_matrix(mesh, x, y, *look, z=z) @ slip
+            return self.displacement(mesh, x, y, z, **kwargs) @ slip
+        return self.los_matrix(mesh, x, y, *look, z=z, **kwargs) @ slip
+
+
+def _slip_vector(slip, n):
+    """`(vector, tensile)`: a slip model on `n` elements or basis functions, as its parameter vector.
+
+    `slip` is the vector itself (`2n`, or `3n` with opening) or an `(n, 2)` / `(n, 3)`
+    array with one column per component, strike, dip, then opening.
+    """
+    slip = np.asarray(slip, dtype=float)
+    if slip.ndim == 2:
+        if slip.shape not in ((n, 2), (n, 3)):
+            raise ValueError(f"slip has shape {slip.shape}; expected ({n}, 2), or ({n}, 3) with opening")
+        slip = slip.T.ravel()
+    slip = slip.ravel()
+    if slip.size not in (2 * n, 3 * n):
+        raise ValueError(f"slip has {slip.size} values; expected {2 * n} (or {3 * n} with opening)")
+    return slip, slip.size == 3 * n
 
 
 def project_los(disp_enu, look_e, look_n, look_u):

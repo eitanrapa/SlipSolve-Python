@@ -510,18 +510,20 @@ def ramp_leakage(inversion, slip=None, kinds=("offset", "linear", "quadratic", "
     """
     from .regularize import ramp_columns
 
-    n = inversion.basis.n_basis
-    if slip is None:
-        parameters = np.concatenate([np.ones(n), np.zeros(n)])
+    n, m = inversion.basis.n_basis, inversion.n_slip
+    if slip is None:                                    # uniform strike slip
+        parameters = np.concatenate([np.ones(n), np.zeros(m - n)])
     elif hasattr(slip, "x"):
-        parameters = np.asarray(slip.x[:2 * n], dtype=float)
+        parameters = np.asarray(slip.x[:m], dtype=float)
     else:
-        parameters = np.asarray(slip, dtype=float).ravel()[:2 * n]
+        parameters = np.asarray(slip, dtype=float).ravel()[:m]
+        if parameters.size == 2 * n < m:                # strike and dip slip given for a tensile inversion
+            parameters = np.concatenate([parameters, np.zeros(m - 2 * n)])
 
     # Whitened, not merely weighted: leakage is "how much of this slip pattern
     # can the ramp columns absorb", and that projection has to be taken in the
     # metric the solver works in, or the answer describes a fit nobody performs.
-    predicted = inversion.whiten(inversion.g[:, :2 * n] @ parameters)
+    predicted = inversion.whiten(inversion.g[:, :m] @ parameters)
     norm = float(np.linalg.norm(predicted))
     if norm == 0:
         raise ValueError("the slip pattern predicts no displacement to leak")

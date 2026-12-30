@@ -111,10 +111,11 @@ strike-slip, and its inversion should say so with `polarity=(-1, 0, 0)`:
 model = inversion.solve(smoothing=0.3, polarity=(-1, 0, 0))   # right-lateral
 ```
 
-`polarity` is `(strike, dip)` flags (a third, tensile entry is accepted and
-ignored): `+1` keeps a component non-negative, `-1` non-positive, `0` leaves it
-free. A polarity bound of the wrong sign does not fail; it returns near-zero slip
-and a poor fit that looks like bad data.
+`polarity` is `(strike, dip)` flags: `+1` keeps a component non-negative, `-1`
+non-positive, `0` leaves it free. A polarity bound of the wrong sign does not fail; it returns
+near-zero slip and a poor fit that looks like bad data. In [opening mode](opening.md) a third
+flag does the same for opening, which is positive when the two faces move apart; without
+opening mode it is ignored.
 
 **Positive `dip_slip` moves the block on the trace's left-hand side up-dip relative
 to the block on its right.** On a fault that dips toward its left-hand side

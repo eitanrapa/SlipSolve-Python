@@ -36,7 +36,7 @@ from ._tde import (STRAIN_STEP, _element_basis, tde_disp_hs, tde_disp_hs_unit,
                    tde_disp_hs_unit_many, tde_strain_hs_unit, tde_strain_hs_unit_many)
 from ._tde import barycentric as _barycentric
 from ._tde import distance_to_triangle as _distance_to_triangle
-from .greens import _as_points, _require_finite
+from .greens import _as_points, _require_finite, _slip_vector
 from ._quadrature import _QUADRATURE_CONSTANT, _QUADRATURE_SAFETY, _triangle_quadrature
 from .wavenumber import TABLE_KEYS
 
@@ -193,6 +193,9 @@ class LayeredTDE:
     #: Nodal columns are integrated over each tent itself (`tent_field`) rather
     #: than projected from element means.
     supports_basis = True
+    #: `los_matrix` and `displacement` give opening columns with `tensile=True`
+    #: (the tables' explosion source carries the isotropic part of an opening).
+    supports_tensile = True
 
     def __init__(self, tables, tolerance=REMAINDER_TOLERANCE, max_order=MAX_ORDER, far=FAR, far_rule="gauss"):
         self.tables = tables
@@ -224,53 +227,57 @@ class LayeredTDE:
         self._interfaces = self.interfaces
 
     # -- the engine protocol ----------------------------------------------------
-    def displacement(self, mesh, x, y, z=None, basis=None):
+    def displacement(self, mesh, x, y, z=None, basis=None, tensile=False):
         """ENU displacement per unit slip, `(npts, 3, 2 * n_parameters)`.
 
         Element columns without a basis (or with the element basis); with a nodal
         basis, each node's column is its tent integrated over every incident triangle.
+        With `tensile`, `3 * n_parameters` columns: opening follows strike and dip slip.
         """
         x, y, z = _as_points(x, y, z)
+        modes = 3 if tensile else 2
         out = None
-        for k, cols, enu in self._columns(mesh, x, y, z, basis):
+        for k, cols, enu in self._columns(mesh, x, y, z, basis, modes):
             if out is None:
-                out = np.zeros((x.size, 3, 2 * cols))
-            out[:, :, k] += enu[:, 0]
-            out[:, :, cols + k] += enu[:, 1]
+                out = np.zeros((x.size, 3, modes * cols))
+            for mode in range(modes):
+                out[:, :, mode * cols + k] += enu[:, mode]
         _require_finite(out, mesh, x, y, z)
         return out
 
-    def los_matrix(self, mesh, x, y, look_e, look_n, look_u, z=None, basis=None):
+    def los_matrix(self, mesh, x, y, look_e, look_n, look_u, z=None, basis=None, tensile=False):
         """Line-of-sight design matrix, `(npts, 2 * n_parameters)`; columns as `displacement`."""
         x, y, z = _as_points(x, y, z)
         look = np.stack([np.asarray(v, dtype=float).ravel()
                          for v in (look_e, look_n, look_u)], axis=1)
         if look.shape[0] != x.size:
             raise ValueError("Look-vector components must match the observation count")
+        modes = 3 if tensile else 2
         g = None
-        for k, cols, enu in self._columns(mesh, x, y, z, basis):
+        for k, cols, enu in self._columns(mesh, x, y, z, basis, modes):
             if g is None:
-                g = np.zeros((x.size, 2 * cols))
+                g = np.zeros((x.size, modes * cols))
             los = np.einsum("pci,pi->pc", enu, look)
-            g[:, k] += los[:, 0]
-            g[:, cols + k] += los[:, 1]
+            for mode in range(modes):
+                g[:, mode * cols + k] += los[:, mode]
         _require_finite(g, mesh, x, y, z)
         return g
 
-    def _columns(self, mesh, x, y, z, basis):
-        """Yield `(column index, n_columns, (npts, 2, 3) ENU of strike and dip)` contributions."""
+    def _columns(self, mesh, x, y, z, basis, modes=2):
+        """Yield `(column index, n_columns, (npts, modes, 3) ENU of strike, dip[, opening])` contributions."""
+        components = tuple(range(modes))
         nodal = basis is not None and getattr(basis, "name", "element") != "element"
         if not nodal:
             n = mesh.n_elements
             for k in range(n):
-                yield k, n, self.element_field(mesh.vertices[k], x, y, z, components=(0, 1))
+                yield k, n, self.element_field(mesh.vertices[k], x, y, z, components=components)
             return
         if basis.name != "node":
             raise ValueError(f"LayeredTDE cannot assemble the {basis.name!r} basis")
         n = basis.n_basis
         triangles = np.asarray(mesh.triangles)
         for e in range(mesh.n_elements):
-            tents = self.tent_field(mesh.vertices[e], x, y, z, components=(0, 1))
+            tents = self.tent_field(mesh.vertices[e], x, y, z, components=components)
             for j, node in enumerate(triangles[e]):
                 yield int(node), n, tents[:, j]
 
@@ -279,16 +286,12 @@ class LayeredTDE:
 
         As `slipsolve.greens.HalfSpaceTDE.forward`, with `basis` the parameterisation (elements by default).
         """
-        slip = np.asarray(slip, dtype=float)
-        if slip.ndim == 2:
-            slip = np.concatenate([slip[:, 0], slip[:, 1]])
-        expected = 2 * (mesh.n_elements if basis is None or getattr(basis, "name", "element") == "element"
-                        else basis.n_basis)
-        if slip.size != expected:
-            raise ValueError(f"slip has {slip.size} values; expected {expected}")
+        n = (mesh.n_elements if basis is None or getattr(basis, "name", "element") == "element"
+             else basis.n_basis)
+        slip, tensile = _slip_vector(slip, n)
         if look is None:
-            return self.displacement(mesh, x, y, z, basis=basis) @ slip
-        return self.los_matrix(mesh, x, y, *look, z=z, basis=basis) @ slip
+            return self.displacement(mesh, x, y, z, basis=basis, tensile=tensile) @ slip
+        return self.los_matrix(mesh, x, y, *look, z=z, basis=basis, tensile=tensile) @ slip
 
     # -- one element ---------------------------------------------------------------
     def element_field(self, vertices, x, y, z=None, offset=None, components=(0, 1, 2)):

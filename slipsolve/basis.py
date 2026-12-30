@@ -44,6 +44,9 @@ class ElementBasis:
     """Slip constant on each triangle: one parameter per element per component."""
 
     name = "element"
+    #: Slip components solved for at each basis function: strike- and dip-slip (2), or
+    #: those and opening (3, `SlipInversion(..., tensile=True)`).
+    n_components = 2
 
     def __init__(self, mesh):
         self.mesh = mesh
@@ -55,8 +58,8 @@ class ElementBasis:
 
     @property
     def n_param(self):
-        """Number of slip parameters: strike- and dip-slip for each basis function."""
-        return 2 * self.n_basis
+        """Number of slip parameters: `n_components` for each basis function."""
+        return self.n_components * self.n_basis
 
     def projection(self):
         """Identity: a coefficient already *is* its element's slip."""
@@ -89,6 +92,8 @@ class NodeBasis:
     """
 
     name = "node"
+    #: As `ElementBasis.n_components`.
+    n_components = 2
 
     def __init__(self, mesh, subdivision=DEFAULT_SUBDIVISION):
         self.mesh = mesh
@@ -102,8 +107,8 @@ class NodeBasis:
 
     @property
     def n_param(self):
-        """Number of slip parameters: strike- and dip-slip for each basis function."""
-        return 2 * self.n_basis
+        """Number of slip parameters: `n_components` for each basis function."""
+        return self.n_components * self.n_basis
 
     def projection(self):
         """Each node's mean contribution to each element it touches: one third.

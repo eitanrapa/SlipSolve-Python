@@ -1,6 +1,8 @@
 """The slip on each sheet of a run's model, along strike against depth, with each sheet's Mw.
 
     python plot_slip.py runs/prod [out=slip.png]
+
+Also draws the model in perspective, into out with "_3d" added to its name.
 """
 import json
 import sys
@@ -13,6 +15,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 from slipsolve import SlipModel  # noqa: E402
+from slipsolve.plot import plot_model_3d  # noqa: E402
 
 
 def main():
@@ -49,6 +52,9 @@ def main():
     out = run / opts.get("out", "slip.png")
     fig.savefig(out, dpi=120, bbox_inches="tight")
     print(out)
+    view = out.with_name(f"{out.stem}_3d{out.suffix}")
+    plot_model_3d(model)[0].savefig(view, dpi=120, bbox_inches="tight")
+    print(view)
 
 
 if __name__ == "__main__":

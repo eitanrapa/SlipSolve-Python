@@ -6,6 +6,8 @@ geometry has to be chosen by comparing geometries on the same data.
 along-strike segments, gives each a dip from a grid, and scores every combination
 on the same samples with the same regularization, so the geometry is the only thing
 that changes.
+When the trace itself is uncertain, or the dip may vary smoothly rather than by segments,
+see [Trace and dip from the data](unknown-geometry.md).
 
 ```python
 from slipsolve import DipSweep

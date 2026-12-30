@@ -748,6 +748,8 @@ class FaultMesh:
                 "dip_direction": ("element", self.dip_direction),
             }
         )
+        if not np.array_equal(self.params[:, 1], self.nodes[:, 2]):         # a supplied surface: down-dip distance
+            ds["node_w"] = ("node", self.params[:, 1])
         if self.centres is not None:
             ds["centre_x"] = ("centre", self.centres[:, 0])
             ds["centre_y"] = ("centre", self.centres[:, 1])
@@ -765,10 +767,10 @@ class FaultMesh:
         from .frame import LocalFrame
 
         nodes = np.column_stack([ds["node_x"].values, ds["node_y"].values, ds["node_z"].values])
-        # params[:, 1] is rebuilt from node_z rather than persisted, which is
-        # exact for every mesh this class builds: the fitted surface moves a node
-        # in map view only, so its parameter depth is its Cartesian z.
-        params = np.column_stack([ds["node_s"].values, ds["node_z"].values])
+        # params[:, 1] is the node's z on every mesh built from a trace: the fitted
+        # surface moves a node in map view only. A supplied surface is laid out
+        # in down-dip distance instead, and persists it as node_w.
+        params = np.column_stack([ds["node_s"].values, ds["node_w" if "node_w" in ds else "node_z"].values])
         frame = ds.attrs.get("frame")
         centres = centre_params = None
         if "centre_x" in ds:

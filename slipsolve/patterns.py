@@ -126,10 +126,11 @@ def poroelastic_pattern(model, time=None, nu_drained=NU_DRAINED, nu_undrained=NU
     drained = HalfSpaceTDE(float(nu_drained)) if drained is None else drained
     undrained = HalfSpaceTDE(float(nu_undrained)) if undrained is None else undrained
     mesh, basis = model.mesh, model.basis
-    slip = np.asarray(model.x, dtype=float)[:2 * basis.n_basis]
+    slip = np.asarray(model.x, dtype=float)[:basis.n_param]     # opening included, for a tensile model
     if frame is not None and not mesh.frame.matches(frame):
         mesh = mesh.in_frame(frame)
         basis = make_basis(mesh, basis.name)
+        basis.n_components = model.basis.n_components
 
     def los(x, y, look_e, look_n, look_u):
         points = (x, y, look_e, look_n, look_u)

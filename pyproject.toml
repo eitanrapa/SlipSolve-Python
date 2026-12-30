@@ -14,18 +14,28 @@ keywords = ["insar", "geodesy", "earthquake", "slip inversion", "dislocation"]
 
 # Deliberately short. This package works on points and meshes rather than
 # rasters, is eager throughout, and uses no dask at all -- so it does not
-# inherit the raster pipeline's dependencies (h5py, snaphu, rasterio, dask).
+# inherit the raster pipeline's heavy dependencies (snaphu, dask, gdal).
 dependencies = [
-    "numpy",
+    "numpy>=1.25",
     "scipy",
-    "xarray",
-    # SlipModel.save writes a zarr ZipStore; the <3 pin is what the tests run
-    # against, since zarr 3 reworked the store API.
-    "zarr>=2.18,<3",
+    # 2025.6.1 is the oldest xarray that passes the tests with zarr 3 (2025.1.2 cannot read its stores).
+    "xarray>=2025.6.1",
+    # SlipModel.save and the resample cache write Zarr. xarray 2026.9 dropped
+    # zarr 2, so zarr 3 is required wherever it installs (Python 3.11 and later);
+    # Python 3.10 gets zarr 2 and an older xarray. The code runs on both.
+    "zarr>=3.1; python_version >= '3.11'",
+    "zarr>=2.18; python_version < '3.11'",
+    # _geo.read_grd opens GMT 6 .grd files (HDF5-backed NetCDF-4) through h5py.
+    "h5py",
     # _geo.py only: the .rio accessor, for writing GMT .grd exports.
     "rioxarray",
     "pyproj",
     "matplotlib",
+    # The compiled dislocation kernels (slipsolve._tde_numba). The code runs without them, on numpy, several times
+    # slower; numba tends to support a new Python some months late.
+    "numba>=0.59; python_version < '3.15'",
+    # Holds BLAS to its share of the cores while the package's own threads run.
+    "threadpoolctl>=3",
 ]
 
 [project.optional-dependencies]

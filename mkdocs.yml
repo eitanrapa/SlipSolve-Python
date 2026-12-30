@@ -79,6 +79,9 @@ nav:
       - The inversion: guide/inversion.md
       - Regularization and resolution: guide/regularization.md
       - Dip sweeps: guide/dip-sweeps.md
+      - The automatic workflow: guide/automatic.md
+      - Trace and dip from the data: guide/unknown-geometry.md
+      - Opening mode: guide/opening.md
       - Production runs: guide/production.md
       - Bimaterial faults: guide/bimaterial.md
       - 3-D heterogeneity: guide/heterogeneity.md

@@ -244,7 +244,7 @@ def iterate_sampling(scenes, mesh, trace, frame, sample_kwargs, coarse_kwargs=No
 
     for round_index in range(1, int(max_rounds) + 1):
         _warn_if_degenerate(model, round_index)
-        previous = model.element_slip.copy()
+        previous = model._element_modes().copy()
         previous_mesh = mesh.digest()
         previous_probe = None if probe is None else _probe_slip(mesh, model, probe)
 
@@ -274,7 +274,7 @@ def iterate_sampling(scenes, mesh, trace, frame, sample_kwargs, coarse_kwargs=No
             change = float(np.abs(
                 _probe_slip(mesh, model, probe) - previous_probe).max())
         else:
-            change = float(np.abs(model.element_slip - previous).max())
+            change = float(np.abs(model._element_modes() - previous).max())
         history.append(_entry(round_index, obs, model, mesh,
                               sampling_field if sampling_field != "model" else "model",
                               change))
@@ -474,9 +474,9 @@ def _probe_lattice(mesh, n_along=200, n_down=40):
 
 
 def _probe_slip(mesh, model, probe):
-    """`model`'s slip at fixed `(s, z)` points, `(n_probe, 2)`.
+    """`model`'s slip at fixed `(s, z)` points, `(n_probe, 2)`, or `(n_probe, 3)` with opening.
 
-    Both components, because `element_slip` carries both -- which keeps this
+    Every component, because `element_slip` carries both shear ones -- which keeps this
     the same quantity the fixed-mesh path differences, so `tol` means "no
     component moved more than this" in either mode rather than two different
     things.
@@ -498,7 +498,7 @@ def _probe_slip(mesh, model, probe):
     from scipy.spatial import cKDTree
 
     index = cKDTree(_laid_end_to_end(mesh, mesh.element_params, "joined_elements")).query(probe)[1]
-    return model.element_slip[index]
+    return model._element_modes()[index]
 
 
 def _laid_end_to_end(mesh, params, counts):
@@ -543,17 +543,16 @@ def sample_slip(model, s, z, component="magnitude"):
     agreement. Every path here fills with `nan`, so a point off the mesh is
     visible rather than quietly zero.
 
-    `component` takes the same three names as
+    `component` takes the same names as
     `slipsolve.plot.plot_slip`, so a sampled field and a drawn one mean
     the same thing.
     """
     from matplotlib.tri import LinearTriInterpolator, Triangulation
 
-    if component not in ("magnitude", "strike", "dip"):
-        raise ValueError(
-            "component must be one of ['dip', 'magnitude', 'strike'], not "
-            f"{component!r}"
-        )
+    tensile = getattr(model, "tensile", False)
+    allowed = ["dip", "magnitude", "strike"] + (["opening", "tensile"] if tensile else [])
+    if component not in allowed:
+        raise ValueError(f"component must be one of {sorted(allowed)}, not {component!r}")
     s = np.asarray(s, dtype=float)
     z = np.asarray(z, dtype=float)
     if s.shape != z.shape:
@@ -565,21 +564,25 @@ def sample_slip(model, s, z, component="magnitude"):
     tri = Triangulation(params[:, 0], params[:, 1],
                         np.asarray(mesh.triangles, dtype=int))
 
+    opening = component in ("opening", "tensile")
     if getattr(getattr(model, "basis", None), "name", None) == "node":
         parts = [np.ma.filled(LinearTriInterpolator(tri, np.asarray(v, float))(s, z),
                               np.nan)
-                 for v in (model.strike_slip, model.dip_slip)]
+                 for v in ((model.opening,) if opening else (model.strike_slip, model.dip_slip))]
     else:
         # Containing triangle, not nearest centroid: -1 marks a point outside
         # the hull, which is the same "no answer here" the interpolator gives.
         index = tri.get_trifinder()(s, z)
         outside = index < 0
-        element = np.asarray(model.element_slip, dtype=float)
+        element = (np.asarray(model.element_opening, dtype=float)[:, None] if opening
+                   else np.asarray(model.element_slip, dtype=float))
         parts = []
-        for column in (0, 1):
+        for column in range(element.shape[1]):
             values = element[np.where(outside, 0, index), column]
             parts.append(np.where(outside, np.nan, values))
 
+    if opening:
+        return parts[0]
     strike, dip = parts
     if component == "strike":
         return strike

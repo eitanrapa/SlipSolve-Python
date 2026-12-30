@@ -109,6 +109,46 @@ inversion = SlipInversion(mesh, Observations.concat([obs, gnss]), engine=engine)
 - Forward maps (`SlipModel.surface_displacement`, `predicted_los`) and the patterns beside the
   slip are computed on the flat surface.
 
+### A DEM as the free surface (boundary elements)
+
+`TopographyTDE` makes the ground itself the traction-free surface. The DEM is meshed with
+triangular dislocations whose slip and opening are solved for so that no traction acts on
+them (a displacement-discontinuity boundary-element method), and the field they add is added
+to the half-space solution. It is a Green's-function engine, so every geometry, slip and
+resolution tool takes it, and `invert` builds one when given a DEM:
+
+```python
+result = invert({"asc": asc, "desc": desc}, dem="elevation.grd", verbose=True)
+```
+
+or, with your own mesh:
+
+```python
+from slipsolve import TopographyTDE
+
+engine = TopographyTDE("elevation.grd", frame, trace=trace, depth=15e3)   # footprint= if buried
+model = SlipInversion(mesh, obs, engine=engine).solve(smoothing=0.3)
+```
+
+- **The DEM.** A GMT `.grd`, netCDF or GeoTIFF file (geographic or projected), a `DataArray`,
+  or a function of local `x, y`; heights in metres. It should cover the data and reach a few
+  source depths beyond the source; beyond the grid its edge value is used.
+- **Depths** are measured from `datum`, an elevation: by default the median ground height near
+  the source. A fault that breaks the surface along `trace` follows the ground, a planar fault
+  staying planar through the mapped trace. A buried source cannot rise above the ground.
+- **How it is assembled.** The surface is solved twice on the same triangles, draped on the DEM
+  and flat, and the difference is added to the analytic half-space answer, so a flat DEM gives
+  the half-space answer exactly and most of the discretisation error cancels.
+- **Accuracy.** Against the exact solution for a half-space tilted by 20 degrees, the
+  displacements are within 1-3% rms (ignoring the slope: 30-55%). Beside a 1.5 km high volcano,
+  against a much finer boundary-element solution, they are within about 1.5% (the elevation
+  shift: 4-7%; flat ground: 15-30%). The surface mesh is finer near the source (`element_size=`,
+  `max_elements=2500`); relief much narrower than its elements is averaged out.
+- **Cost.** The surface system is dense and factorised once per engine, about 10-15 s; after
+  that each new fault geometry costs little more than in a half-space.
+- **Limits.** A homogeneous half-space only, not a layered or heterogeneous crust. The
+  observations' own `elevation` values are not used with it.
+
 ## Earth's curvature and gravity
 
 Every engine is flat and non-gravitating. Near a fault that costs little, but by a few

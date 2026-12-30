@@ -23,9 +23,11 @@ What this does not buy is a better slip estimate. The natural argument for a
 covariance model is that a smooth correlated blob is the shape a shallow slip
 patch makes, so an inversion that does not know the noise is correlated will fit
 it with slip. In synthetic recovery tests that did not happen: compared at each
-weighting's own best damping, the whitened solve recovered a planted patch worse
-than the plain one, at every signal-to-noise ratio, effective rank and cell size
-tried.
+weighting's own best damping, the whitened solve recovered a planted patch no
+better than the plain one, to within about 10% over noise seeds. That needs the
+fault edges held as firmly as the whitened data are weighted, which `solve` does
+by default with a noise model; at `boundary_ratio=1`, which holds nothing against
+whitened rows, the whitened solve came out about twice as bad.
 
 The reason is that generalised least squares is minimum variance only among
 unbiased estimators, and this one is biased: bound constrained, and damped hard
@@ -80,8 +82,10 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 import scipy.linalg as sla
+from scipy.linalg import lapack
 from scipy.optimize import least_squares
 
+from ._threads import map_parallel
 from .diagnostics import DEFAULT_MIN_DISTANCE, _blocks
 
 #: Covariance shapes available to `fit_covariance`. `"exponential"` is
@@ -543,10 +547,12 @@ def _reml_value_grad(p, dist, inv_count, ramp, r, kind):
     c = sill * corr
     c[np.diag_indices_from(c)] += nugget * inv_count
     try:
-        lower = sla.cholesky(c, lower=True)
-    except sla.LinAlgError:
+        lower = np.linalg.cholesky(c)                                  # NumPy's lets other tracks' fits run meanwhile
+    except np.linalg.LinAlgError:
         return 1e300, np.zeros_like(p)
-    ci = sla.cho_solve((lower, True), np.eye(c.shape[0]))
+    # C^-1 from its Cholesky factor (LAPACK potri): a third of the work of solving for the identity
+    ci = lapack.dpotri(lower, lower=1)[0]
+    ci = np.tril(ci) + np.tril(ci, -1).T
     value = 2.0 * np.sum(np.log(np.diag(lower)))
     if ramp.shape[1]:
         cir = ci @ ramp
@@ -633,6 +639,50 @@ def fit_reml(obs, residual, track=None, ramp="quadratic", kind="exponential", st
             f"{ramp!r} ramp does not span", RuntimeWarning, stacklevel=2)
     return CovarianceModel(sill=sill, range_m=range_m,
                            nugget=max(nugget, MIN_NUGGET_FRACTION * sill), kind=kind)
+
+
+def residual_noise(obs, residual, ramp="linear"):
+    """A noise model per track from `residual`: correlated where the samples can show it, else white.
+
+    A track of at least 30 samples at distinct places is fitted by `fit_reml`, and reduced to white noise if nothing
+    stands beside the averaged pixel noise; stations (too few, or several components at a place) take the residuals'
+    variance, and no less than their own.
+    """
+    ds = obs.ds
+    track = np.asarray(ds["track"].values).astype(str)
+    correlated = []                                            # the tracks whose samples can show a correlation
+    for name in dict.fromkeys(track):
+        rows = track == name
+        xy = np.column_stack([ds["x"].values[rows], ds["y"].values[rows]])
+        distinct = len(np.unique(np.round(xy), axis=0))
+        if distinct >= 30 and distinct == rows.sum():
+            correlated.append(name)
+
+    def fit(name):
+        kind = ramp.get(name, ramp.get("*", "none")) if isinstance(ramp, dict) else ramp
+        return fit_reml(obs, residual, track=name, ramp=kind)
+
+    with warnings.catch_warnings():                            # set here: it is not safe to set from the threads
+        warnings.simplefilter("ignore", RuntimeWarning)
+        fitted = dict(zip(correlated, map_parallel(fit, correlated)))      # tracks are independent
+
+    out = {}
+    for name in dict.fromkeys(track):
+        rows = track == name
+        if name in fitted:
+            model = fitted[name]
+            count = float(np.median(np.maximum(ds["count"].values[rows], 1))) if "count" in ds else 1.0
+            if model.sill < 0.1 * model.nugget / count:      # nothing beside the averaged pixel noise
+                model = CovarianceModel(sill=0.0, range_m=1e9, nugget=model.total_variance)
+            out[name] = model
+        else:
+            count = float(np.mean(np.maximum(ds["count"].values[rows], 1))) if "count" in ds else 1.0
+            variance = max(float(np.mean(residual[rows] ** 2)), 1e-12)
+            if "cell_size" in ds and "std" in ds and not np.any(ds["cell_size"].values[rows] > 0):
+                # stations are no better than their stated errors, however closely a few of them are fitted
+                variance = max(variance, float(np.median(ds["std"].values[rows] ** 2)))
+            out[name] = CovarianceModel(sill=0.0, range_m=1e9, nugget=variance * count)
+    return out
 
 
 def cell_ratio_warning(obs, model, track=None):
