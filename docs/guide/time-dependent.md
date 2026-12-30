@@ -301,12 +301,21 @@ result.moment()                                      # the moment deficit rate, 
   far field.
 - **Screen the velocities first** (`screen_velocities`). Subsiding basins and landslides move
   stations by mm/yr to cm/yr, horizontals included, and they bias the locking depth.
-- **A steep fault takes none of the motion across it.** On a dipping fault that motion is dip-slip,
+- **The motion across a fault is dip-slip on a dipping one, opening on a steep one.** As dip-slip it is
   the rate over the cosine of the dip, which grows without limit towards vertical. So each segment
-  goes by its whole surface: steeper than 75°, it takes none, because an uneven strike-slip fault has
-  leaning patches and bends, and none of them should thrust. `dip_slip=` sets it by hand, for all
-  faults or one entry each. What is left is a step in velocity at the trace, the `across_rate` of
-  `fault_table()`: taking it up would need opening.
+  goes by its whole surface: steeper than 75°, it opens (or closes) instead, and the leaning patches
+  of an uneven strike-slip fault do not thrust. Locked, such a fault holds its blocks together both
+  ways. With sideways slip alone, their motion across it would stay as a step in velocity at the
+  trace, and bend the block rates. `dip_slip=` and `opening=` set it by hand, for all faults or one
+  entry each, and `fault_table()` says what each segment does with its `across_rate` (`across_as`).
+  Opening doubles an upright fault's free parameters: a network of thousands of elements takes
+  several times longer to solve than with `opening=False`.
+- **Opening is not slip an earthquake gives back.** `result.opening` is the strain that builds up across
+  a locked fault, so `coupling` and every prediction have it, and `moment()` and `deficit_rate` do not.
+  Its up-down part is left out unless `lift=True`: in an elastic half-space the ground beside a locked
+  fault rises by up to a third of the closing, because the rock coming in vanishes into the fault
+  below, and real rock does not. The half-space and layered engines have opening; with a rigidity
+  contrast or voxels the step stays, with a warning.
 - **A forward model's field**, such as a past earthquake's relaxation, goes in as a pattern
   (`patterns=`).
 - **Everything is in m/yr**, including `rms_min` and `strike=`/`dip=`. `moment_magnitude` is
@@ -331,7 +340,7 @@ faults = [[(None, junction, "bay", "pacific"), (junction, None, "east", "salinia
 inversion = InterseismicInversion(mesh, obs, blocks=block_labels(obs, polygons), faults=faults, strain=("east",))
 result = inversion.solve(smoothing=lam, sides=("bottom",))       # only the bottom pinned: a sheet's end may be a junction
 
-result.fault_table()    # per segment: its blocks, dip, long-term rates, mean coupling, moment deficit
+result.fault_table()    # per segment: its blocks, dip, long-term rates past and across, mean coupling, moment deficit
 result.block_table()    # per block: rms of the data, less the rotation, and of the residual
 result.strain           # {block: (exx, exy, eyy)}, m/yr per 1000 km
 folds = cell_folds(obs, cell=50e3, n_folds=8, groups=blocks)     # blocked_cv_curve(..., folds=folds)
@@ -436,9 +445,9 @@ regional.blocks[["name", "euler_lon", "euler_lat", "euler_rate"]]
 - **Fit each part's amplitude freely before holding any at 1.** A regional model's own picture of
   the local blocks competes with the local model's: its smaller blocks and the faults between
   them describe the same ground as the local blocks, and the data can reject them.
-- **Tensile slip is how rigid blocks take fault-normal motion across a vertical segment.** Where
-  blocks converge or diverge across vertical faults it can be most of a regional model's field,
-  while the local faults carry no fault-normal deficit at all.
+- **Tensile slip is how rigid blocks take fault-normal motion across a vertical segment**, here as in
+  the local model (`opening`). Where blocks converge or diverge across vertical faults it can be most
+  of a regional model's field. It comes with its up-down part, which the local faults' leaves out.
 - **The far field moves the local rates.** Held-out misfit can be flat while a held part moves
   slip between neighbouring local faults by several mm/yr; read the rates beside the misfit.
 

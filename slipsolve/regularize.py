@@ -31,7 +31,7 @@ MEAN_VALUE_SCALE = 0.5
 
 
 def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform",
-                       mesh=None):
+                       mesh=None, parts=None):
     """Rows penalising the slip difference across each shared element edge.
 
     `neighbors` is the `(m, 3)` adjacency from
@@ -60,6 +60,10 @@ def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform
     approximation to the gradient, and needs `mesh=`. The node basis's
     `laplace_beltrami` is already shape- and area-weighted and needs
     none of this.
+
+    `parts`, one label per element, empties the second block's rows between elements of
+    different parts: where one's second component is dip-slip and the other's opening
+    (`slipsolve.interseismic`), they are not one field to smooth.
     """
     neighbors = np.asarray(neighbors)
     n_elements = neighbors.shape[0]
@@ -94,6 +98,8 @@ def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform
             row = r + block * len(edges)
             offset = block * n_elements
             weight = ratio * scale[r]
+            if block and parts is not None and parts[i] != parts[j]:
+                weight = 0.0
             rows += [row, row]
             cols += [i + offset, j + offset]
             vals += [weight, -weight]
@@ -104,7 +110,7 @@ def neighbor_smoothing(neighbors, ss_ratio=1.0, ds_ratio=1.0, weighting="uniform
 
 
 def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
-                     mass="voronoi"):
+                     mass="voronoi", parts=None):
     """Smoothing for a **nodal** slip field: a Laplacian on the fault surface.
 
     `neighbor_smoothing` differences neighbouring *elements*, which is the
@@ -128,6 +134,9 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
     `neighbor_smoothing`, so one smoothing weight means the same on a coarse mesh
     as a fine one and in both parameterizations. The reference's spectral
     normalisation is left out, as it is there too (commented out).
+
+    `parts`, one label per node, cuts the second block between nodes of different parts,
+    as in `neighbor_smoothing`.
     """
     nodes = mesh.nodes
     n = mesh.n_nodes
@@ -145,19 +154,16 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
                 vals.append(weight)
     weights = sp.csr_matrix((vals, (rows, cols)), shape=(n, n))
 
-    degree = np.asarray(weights.sum(axis=1)).ravel()
-    laplacian = sp.diags(degree) - weights
-
-    if form == "curvature":
-        scale = sp.diags(1.0 / np.sqrt(np.maximum(_mixed_mass(mesh, mass), 1e-15)))
-        power = 2
-    elif form == "dirichlet":
-        scale = sp.diags(1.0 / np.sqrt(np.maximum(degree, 1e-15)))
-        power = 1
-    else:
+    if form not in ("curvature", "dirichlet"):
         raise ValueError(f"Unknown form {form!r}; expected curvature or dirichlet")
+    nodal_mass = _mixed_mass(mesh, mass) if form == "curvature" else None
 
-    operator = scale @ laplacian
+    def assemble(weights):
+        degree = np.asarray(weights.sum(axis=1)).ravel()
+        share = degree if nodal_mass is None else nodal_mass
+        return sp.diags(1.0 / np.sqrt(np.maximum(share, 1e-15))) @ (sp.diags(degree) - weights)
+
+    operator = assemble(weights)
 
     # Normalise to the same scale as `neighbor_smoothing`, whose rows are a plain
     # `[+1, -1]` difference and so have an absolute row sum of 2.
@@ -169,12 +175,16 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
     # parameter to zero. Normalising by the operator's own norm gives the
     # intended mesh invariance directly.
     row_sum = np.abs(operator).sum(axis=1).max()
-    if row_sum > 0:
-        operator = operator * (2.0 / float(row_sum))
-    _ = power  # the reference's edge-length prefactor, cancelled by the above
+    norm = 2.0 / float(row_sum) if row_sum > 0 else 1.0
+    operator = second = operator * norm
+    parts = None if parts is None else np.asarray(parts)
+    if parts is not None and np.any(parts != parts[0]):
+        edges = weights.tocoo()
+        edges.data = np.where(parts[edges.row] == parts[edges.col], edges.data, 0.0)
+        second = assemble(edges.tocsr()) * norm
 
     zero = sp.csr_matrix((n, n))
-    return sp.bmat([[ss_ratio * operator, zero], [zero, ds_ratio * operator]],
+    return sp.bmat([[ss_ratio * operator, zero], [zero, ds_ratio * second]],
                    format="csr")
 
 

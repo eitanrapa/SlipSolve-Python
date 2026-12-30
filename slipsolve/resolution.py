@@ -1566,9 +1566,8 @@ def bound_fraction(model, tolerance=1e-3):
     from .regularize import slip_bounds
 
     options = getattr(model, "options", None) or {}
-    x = np.concatenate([np.ravel(np.asarray(model.strike_slip, dtype=float)),
-                        np.ravel(np.asarray(model.dip_slip, dtype=float))])
-    n = x.size // 2
+    n = np.size(model.strike_slip)
+    x = np.ravel(np.asarray(model.x, dtype=float))[:2 * n]
 
     def limits(pair):
         # one value, one per parameter, or one per parameter of one field of several
@@ -1754,8 +1753,7 @@ def resolution_bias(matrix, model):
     """
     matrix = np.asarray(matrix, dtype=float)
     n = np.size(model.strike_slip)
-    slip = np.concatenate([np.asarray(model.strike_slip, dtype=float),
-                           np.asarray(model.dip_slip, dtype=float)])
+    slip = np.asarray(model.x, dtype=float)[:2 * n]
     if matrix.shape[0] < 2 * n:
         raise ValueError(
             f"the matrix is {matrix.shape} but the model has {2 * n} slip "

@@ -168,7 +168,7 @@ def test_blocks_plus_back_slip_is_the_arctangent():
     v_s, v_d = inv.long_term_slip({"north": north, "south": south})
     middle = np.abs(mesh.params[:, 0] - mesh.params[:, 0].mean()) < 300e3
     assert np.allclose(v_s[middle], -_RATE, rtol=2e-3), "right-lateral: negative"
-    assert np.all(v_d == 0.0)
+    assert inv.opens.all() and np.abs(v_d[middle]).max() < 0.02 * _RATE, "nothing moves across it"
 
     back_slip = -v_s
     surface = inv.g[:, :mesh.n_nodes] @ back_slip
@@ -228,14 +228,17 @@ def test_a_wavy_upright_fault_does_not_thrust():
         inv, poles = _leaning(_sway, sideways=sideways)
         assert inv.mesh.dip.min() < 72.0, "some patches lean well past any limit on their own"
         v_s, v_d = inv.long_term_slip(poles)
-        assert np.all(v_d == 0.0)
-    # What nothing takes up is in the table, beside the dip each segment was judged by.
+        assert inv.opens.all()
+        assert np.allclose(np.hypot(v_s, v_d), np.hypot(sideways, _CLOSING), rtol=0.01), "the whole motion at every node, past and across"
+        assert np.all(_leaning(_sway, sideways=sideways, opening=False)[0].long_term_slip(poles)[1] == 0.0)
+    # The blocks' motion across it is in the table, beside the dip each segment was judged by.
     obs = Observations(inv.obs.ds.assign(los=("obs", _moving(inv, poles))))
     model = InterseismicInversion(inv.mesh, obs, blocks=inv.blocks, faults=("north", "south")).solve(smoothing=1e4, coupling=(0.0, 1e-9))
     table = model.fault_table()
     assert table["dip"].iloc[0] > 88.0 and table["dip_rate"].iloc[0] == 0.0
     assert table["across_rate"].iloc[0] == pytest.approx(-1e3 * _CLOSING, abs=0.1), "closing, so negative"
-    assert model.options["dip_slip"] == [False]
+    assert table["across_as"].iloc[0] == "opening"
+    assert model.options["dip_slip"] == [False] and model.options["opening"] == [True]
 
 
 @pytest.mark.parametrize("dip", [30.0, 60.0, 120.0])
@@ -267,19 +270,23 @@ def test_each_segment_is_judged_by_its_own_dip():
     half = lambda s, z: np.where(s > 0.5 * s.max() + 5e3, 1.0, 0.0) * _tilt(50.0)(s, z)
     span = _leaning(half)[0].mesh.params[:, 0].max()
     middle = 0.5 * span + 5e3
-    inv, poles = _leaning(half, faults=[[(None, middle, "north", "south"), (middle, None, "north", "south")]])
+    faults = [[(None, middle, "north", "south"), (middle, None, "north", "south")]]
+    inv, poles = _leaning(half, faults=faults)
     _, v_d = inv.long_term_slip(poles)
     s = inv.mesh.params[:, 0]
-    assert np.all(v_d[s < middle - 4e3] == 0.0)
-    assert np.allclose(v_d[s > middle + 4e3], _CLOSING / np.cos(np.radians(50.0)), rtol=0.01)
+    assert np.array_equal(inv.opens, s < middle)
+    assert np.allclose(v_d[s < middle - 4e3], -_CLOSING, rtol=0.01), "opening, so negative where the blocks close"
+    assert np.allclose(v_d[s > middle + 4e3], _CLOSING / np.cos(np.radians(50.0)), rtol=0.01), "reverse slip"
+    stepped, _ = _leaning(half, faults=faults, opening=False)
+    assert np.all(stepped.long_term_slip(poles)[1][s < middle] == 0.0)
 
 
 def test_dip_slip_can_be_set_by_hand():
     steep, poles = _leaning(_tilt(82.0))
-    assert np.all(steep.long_term_slip(poles)[1] == 0.0)
+    assert steep.opens.all() and np.allclose(steep.long_term_slip(poles)[1], -_CLOSING, rtol=2e-3)
     forced, _ = _leaning(_tilt(82.0), dip_slip=True)
     assert np.allclose(forced.long_term_slip(poles)[1], _CLOSING / np.cos(np.radians(82.0)), rtol=2e-3)
-    quiet, _ = _leaning(_tilt(45.0), dip_slip=[False])
+    quiet, _ = _leaning(_tilt(45.0), dip_slip=[False], opening=False)
     assert np.all(quiet.long_term_slip(poles)[1] == 0.0)
     same, _ = _leaning(_tilt(45.0), dip_slip=[None])
     assert np.all(same.long_term_slip(poles)[1] > 0.0)

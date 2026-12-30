@@ -166,11 +166,11 @@ def regularization_blocks(inversion, ss_ratio=1.0, ds_ratio=3.0, boundary_ratio=
     """
     if inversion.basis.name == "element":
         smooth = neighbor_smoothing(inversion.mesh.neighbors, ss_ratio, ds_ratio,
-                                    weighting=smooth_weighting, mesh=inversion.mesh)
+                                    weighting=smooth_weighting, mesh=inversion.mesh, parts=getattr(inversion, "opens", None))
     else:
         # A continuous field lives on the nodes, so neighbouring *elements* is
         # the wrong thing to difference; the surface Laplacian is the right one.
-        smooth = laplace_beltrami(inversion.mesh, ss_ratio, ds_ratio)
+        smooth = laplace_beltrami(inversion.mesh, ss_ratio, ds_ratio, parts=getattr(inversion, "opens", None))
     boundary = _boundary_rows(inversion.basis, sides, boundary_ratio * inversion.boundary_scale,
                               getattr(inversion, "pinned", None))
     n_ramp = inversion.n_ramp
@@ -602,6 +602,10 @@ class SlipInversion:
     #: whatever the `sides` of a solve: a sheet's lower edge where it ends on another sheet,
     #: which lies at no single depth. `None` pins nothing beyond the sides.
     pinned = None
+
+    #: A mask over the basis functions whose second slip component is opening, not dip-slip, where
+    #: a subclass has any (`slipsolve.interseismic`). Smoothing never runs from one kind to the other.
+    opens = None
 
     def __init__(self, mesh, obs, engine=None, ramp="none", basis="element",
                  velocity_model=None, covariance=None, sees=None, extra_columns=None,
@@ -2078,9 +2082,9 @@ class SlipModel:
         smooth = (neighbor_smoothing(mesh.neighbors, options["ss_ratio"],
                                      options["ds_ratio"],
                                      weighting=options.get("smooth_weighting", "uniform"),
-                                     mesh=mesh)
+                                     mesh=mesh, parts=options.get("opens"))
                   if self.basis.name == "element"
-                  else laplace_beltrami(mesh, options["ss_ratio"], options["ds_ratio"]))
+                  else laplace_beltrami(mesh, options["ss_ratio"], options["ds_ratio"], parts=options.get("opens")))
         n_ramp = self.ramp.size
         if n_ramp:
             smooth = sp.hstack([smooth, sp.csr_matrix((smooth.shape[0], n_ramp))],

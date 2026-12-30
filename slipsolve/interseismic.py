@@ -21,6 +21,7 @@ against the arctangent of Savage & Burford (1973) in the tests.
 the trace's left does relative to the block on its right. So on a right-lateral fault the
 long-term strike-slip is negative and the back-slip positive. `coupling` is
 `-(s V_s + d V_d) / |V|^2`: 1 where fully locked, 0 where creeping at the long-term rate.
+Opening is positive where the blocks move apart.
 
 **Rotations** are parameterised at each block's centre, where the three coefficients are
 east velocity, north velocity (m/yr at the centre) and spin (m/yr per 1000 km,
@@ -52,22 +53,26 @@ so an interseismic inversion on a plane per track rests on the GNSS and the near
 A signal of known shape, such as a forward model's prediction of a past earthquake's relaxation,
 goes in beside the back-slip as a pattern with a free amplitude (`patterns=`, `slipsolve.patterns`).
 
-**Motion across a fault** is dip-slip on a dipping one, `rate / cos(dip)`. A steep one, judged by its
-whole surface, takes none: `dip_slip=` in `InterseismicInversion`.
-
-**Not here:** tensile slip, so the motion across a steep fault gets no back-slip.
+**Motion across a fault** is dip-slip on a dipping one, `rate / cos(dip)`. That is unbounded towards
+vertical, so on a steep one, judged by its whole surface, it is opening instead, as block models have it
+(Meade & Loveless 2009): a horizontal slip vector straight across the fault. Without it a locked steep fault holds
+its blocks together sideways only, and the motion across it is left as a step in velocity at its trace, which
+bends the block rates. See `dip_slip=` and `opening=` in `InterseismicInversion`.
 """
 
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 
-from .greens import HalfSpaceTDE
-from .inversion import SlipInversion, SlipModel, _far_enough, pinned_edges
+from .basis import ElementBasis, make_basis
+from .greens import HalfSpaceTDE, _element_fields, _require_finite
+from .inversion import (TOPOGRAPHY_STEP, SlipInversion, SlipModel, _by_levels, _far_enough, obs_elevation,
+                        pinned_edges)
 from .patterns import PREFIX as PATTERN_PREFIX
 from .patterns import amplitudes
 from .regularize import slip_bounds
-from .sampling import frame_looks
+from .sampling import frame_looks, geographic_enu
 
 #: WGS84, for the positions a rotation acts on.
 _A = 6378137.0
@@ -93,7 +98,7 @@ _SIDE_ROWS = 10
 
 #: A fault segment dipping more than this, its whole surface taken together, takes none of its
 #: blocks' motion across it as dip-slip: that would be `rate / cos(dip)`, unbounded towards
-#: vertical, and faults this steep mostly slip sideways. `dip_slip=` overrules it.
+#: vertical, and faults this steep mostly slip sideways. It opens instead. `dip_slip=` overrules it.
 MAX_DIP_FOR_DIP_SLIP = 75.0
 #: Past this no dip-slip stands for a motion across the fault, whatever `dip_slip=` says.
 _UPRIGHT = 89.0
@@ -326,7 +331,7 @@ def coupling_bounds(long_term, coupling=(0.0, 1.0)):
     `long_term` is `(V_s, V_d)`; `coupling` the range allowed. The box is the corners'
     back-slip, so a node's rake is not pinned to its long-term rake: the components are
     bounded separately. A component with no long-term rate has coinciding limits, so it
-    is fixed at zero, not solved for: on a steep fault there is no dip-slip deficit.
+    is fixed at zero, not solved for.
     """
     out = {}
     for key, rate in zip(("strike", "dip"), long_term):
@@ -334,6 +339,72 @@ def coupling_bounds(long_term, coupling=(0.0, 1.0)):
         a, b = -float(coupling[0]) * rate, -float(coupling[1]) * rate
         out[key] = (np.minimum(a, b), np.maximum(a, b))
     return out
+
+
+def _rows(obs, rotated):
+    """`(x, y, look_e, look_n, look_u)` of each row, as the Green's functions take them: in the frame's axes if `rotated`."""
+    ds = obs.ds
+    looks = obs.frame_looks() if rotated else (ds["look_e"].values, ds["look_n"].values, ds["look_u"].values)
+    return (ds["x"].values.astype(float), ds["y"].values.astype(float), *looks)
+
+
+def _opening_engine(engine):
+    """The engine that gives an element's opening for `engine`, or `None`.
+
+    The curvature of the Earth is left out of it: a locked fault's opening dies off within a few locking depths.
+    An engine built on the closed form in its own way (over terrain, say) is not taken for the closed form.
+    """
+    from .curvature import Curvature
+
+    flat = engine.base if isinstance(engine, Curvature) else engine
+    return flat if type(flat) is HalfSpaceTDE or hasattr(flat, "tent_field") else None
+
+
+def _element_slips(engine, mesh, basis, elements, x, y):
+    """`(e, k, field)`: basis function `k`'s share of element `e`'s field, `(npts, 3, 3)`: unit strike-slip, dip-slip
+    and opening (axis 1), east, north and up (axis 2)."""
+    nodal = basis.name == "node"
+    owners = mesh.triangles if nodal else np.arange(mesh.n_elements)[:, None]
+    if hasattr(engine, "tent_field"):
+        for e in elements:
+            field = (engine.tent_field(mesh.vertices[e], x, y, components=(0, 1, 2)) if nodal
+                     else engine.element_field(mesh.vertices[e], x, y)[:, None])
+            for j, k in enumerate(owners[e]):
+                yield e, k, field[:, j]
+        return
+    # Constant slip on a triangle: each of its nodes has an equal share (`NodeBasis.projection`).
+    some = SimpleNamespace(vertices=mesh.vertices[elements])
+    for chunk, unit in _element_fields(some, x, y, np.zeros(x.size), engine.nu):
+        for e, field in zip(elements[chunk], unit):
+            field = np.transpose(field, (2, 0, 1)) / owners.shape[1]
+            for k in owners[e]:
+                yield e, k, field
+
+
+def _fault_axes(mesh, basis):
+    """Each basis function's map position and unit strike and dip vectors."""
+    normals = mesh.normals
+    strike = np.cross([0.0, 0.0, 1.0], normals)
+    strike = strike / np.linalg.norm(strike, axis=1, keepdims=True)
+    dip = np.cross(normals, strike)
+    if basis.name == "element":
+        return mesh.centroids, strike, dip
+    scatter = basis.projection().T
+    weighted = [np.asarray(scatter @ (mesh.areas[:, None] * v)) for v in (strike, dip)]
+    strike, dip = (v / np.linalg.norm(v, axis=1, keepdims=True) for v in weighted)
+    return mesh.nodes, strike, dip
+
+
+def _apart(strike):
+    """The horizontal unit vectors across the fault, towards the left of its trace: positive as the blocks move apart."""
+    return np.column_stack([strike[:, 1], -strike[:, 0]])
+
+
+def _on_elements(normals):
+    """`(n_elements, 2, 3)`: the strike-slip, dip-slip and opening that make a unit horizontal slip vector, along x and y."""
+    level = np.hypot(normals[:, 0], normals[:, 1])[:, None]
+    strike = np.column_stack([-normals[:, 1], normals[:, 0]]) / level
+    return np.stack([strike, -normals[:, 2:] * normals[:, :2] / level, normals[:, :2]], axis=2)
 
 
 class InterseismicInversion(SlipInversion):
@@ -353,9 +424,22 @@ class InterseismicInversion(SlipInversion):
     `dip_slip` says which faults take the motion of their blocks across them as dip-slip:
     `True`, `False` or `None`, for all or one entry per fault. `None`, the default, goes by the
     dip of each segment's whole surface: up to `MAX_DIP_FOR_DIP_SLIP` it does. An uneven
-    strike-slip fault has leaning patches, and none of them thrusts. What a steep fault leaves
-    is a step in velocity at its trace, `across_rate` in `InterseismicModel.fault_table`: taking
-    it up needs opening, which is not here.
+    strike-slip fault has leaning patches, and none of them thrusts.
+
+    `opening`, in the same form, says which take it as opening: `None`, the default, all that
+    take no dip-slip, and `True` a dipping fault too. It is then the second slip component of
+    their basis functions (`opens` is the mask), bounded by the blocks' motion apart as the
+    strike-slip is by their motion past each other. Tools that split a resolution or a limit by
+    component file it under dip-slip. `False` leaves that motion as a step in velocity at the
+    trace, `across_rate` in `InterseismicModel.fault_table`. The half-space and layered engines
+    have opening, and `slipsolve.curvature.Curvature` takes its flat engine's; with any other
+    the step stays, with a warning. A node that opens has one horizontal slip vector for all of
+    its elements, so a locked fault holds its blocks together at its bends too.
+
+    `lift` keeps the up-down part of that field. In an elastic half-space, blocks closing on a
+    locked fault lift the ground beside it by up to 1/pi of their closing rate, because the
+    rock they bring in vanishes into the fault below. It is off by default: real rock does not
+    vanish, and on a network of several hundred stations the up rates showed 0.0 +- 0.1 of it.
 
     `ramp` is per track, as ever: `{"gnss": "none", "*": "linear"}`. `nuisance_prior`
     limits a ramp or a rotation; see `SlipInversion`, and note
@@ -375,7 +459,7 @@ class InterseismicInversion(SlipInversion):
 
     def __init__(self, mesh, obs, blocks=None, faults=None, engine=None, ramp="none", basis="node",
                  velocity_model=None, covariance=None, nuisance_prior=None, frame_looks=True, strain=(), patterns=(),
-                 dip_slip=None):
+                 dip_slip=None, opening=None, lift=False):
         self.blocks = None if blocks is None else np.asarray(blocks, dtype=str)
         extra, self.block_centres = None, {}
         if self.blocks is not None:
@@ -389,21 +473,19 @@ class InterseismicInversion(SlipInversion):
             if pattern.frame is not None:
                 mesh.frame.require_match(pattern.frame, f"The pattern {pattern.name!r}")
         if self.patterns:
-            looks = obs.frame_looks() if frame_looks else tuple(obs.ds[k].values for k in ("look_e", "look_n", "look_u"))
-            x, y = obs.ds["x"].values.astype(float), obs.ds["y"].values.astype(float)
-            columns = [pattern.values(x, y, *looks).sum(axis=1) for pattern in self.patterns]
+            rows = _rows(obs, frame_looks)
+            columns = [pattern.values(*rows).sum(axis=1) for pattern in self.patterns]
             names = [f"{PATTERN_PREFIX}{pattern.name}" for pattern in self.patterns]
             extra = ((np.column_stack(columns), names) if extra is None
                      else (np.column_stack([extra[0], *columns]), list(extra[1]) + names))
         engine = engine or HalfSpaceTDE()
-        super().__init__(mesh, obs, engine=engine, ramp=ramp, basis=basis, velocity_model=velocity_model,
-                         covariance=covariance, extra_columns=extra, nuisance_prior=nuisance_prior,
-                         frame_looks=frame_looks)
-        self.boundary_scale = pinned_edges(self.w)
-        self.faults = None
+        self.faults, self.lift, g = None, bool(lift), None
         if faults is not None:
             if blocks is None:
                 raise ValueError("faults names blocks, so it needs blocks=")
+            mesh.frame.require_match(obs.frame, "Observations")
+            # What the assembly needs to know first: which basis functions open.
+            self.mesh, self.obs, self.engine, self.basis = mesh, obs, engine, make_basis(mesh, basis)
             self.faults = _fault_segments(faults, self.fault_labels(), self._basis_arc())
             unknown = sorted({name for segments in self.faults for segment in segments for name in segment[2:]}
                              - set(self.block_centres))
@@ -412,8 +494,52 @@ class InterseismicInversion(SlipInversion):
                                  f"the blocks are {sorted(self.block_centres)}")
             self._check_sides()
             self._least_lean = self._dip_slip_segments(dip_slip)
-        elif dip_slip is not None:
-            raise ValueError("dip_slip is about the blocks' motion across a fault, so it needs faults=")
+            self._segment_opens = self._opening_segments(opening, dip_slip)
+            self.opens = np.zeros(self.basis.n_basis, dtype=bool)
+            for (*_, on), opens in zip(self._segment_masks(), self._segment_opens):
+                self.opens |= on & opens
+            if self.opens.any():
+                g = self._assemble(frame_looks)
+        elif dip_slip is not None or opening is not None:
+            raise ValueError("dip_slip and opening are about the blocks' motion across a fault, so they need faults=")
+        super().__init__(mesh, obs, engine=engine, ramp=ramp, basis=basis, velocity_model=velocity_model,
+                         covariance=covariance, extra_columns=extra, nuisance_prior=nuisance_prior, g=g,
+                         frame_looks=frame_looks)
+        self.boundary_scale = pinned_edges(self.w)
+
+    def _assemble(self, rotated):
+        """`slipsolve.inversion.assemble_design`, with the columns of the basis functions that open made here."""
+        mesh, basis, opens, n = self.mesh, self.basis, self.opens, self.basis.n_basis
+        flat, rows = _opening_engine(self.engine), _rows(self.obs, rotated)
+        strike = _fault_axes(mesh, basis)[1]
+        along, apart, turned = strike[:, :2], _apart(strike), _on_elements(mesh.normals)
+
+        def design(depth, on):
+            lowered = mesh.lowered(depth) if depth else mesh
+            x, y, *look = (v[on] for v in rows)
+            look = np.column_stack(look)[:, None]
+            level = look * (1.0, 1.0, float(self.lift))
+            g = np.zeros((x.size, 2 * n))
+            for e, k, field in _element_slips(flat, lowered, basis, np.arange(mesh.n_elements), x, y):
+                los = np.sum(field * look, axis=2)
+                if opens[k]:
+                    los[:, 1:] = np.sum(field[:, 1:] * level, axis=2)
+                    g[:, k] += los @ (along[k] @ turned[e])
+                    g[:, n + k] += los @ (apart[k] @ turned[e])
+                else:
+                    g[:, k] += los[:, 0]
+                    g[:, n + k] += los[:, 1]
+            _require_finite(g, lowered, x, y)
+            if flat is not self.engine:
+                curved = self.engine.correction(lowered, x, y, look[:, 0].T, basis=basis)
+                curved[:, n + np.flatnonzero(opens)] = 0.0
+                g += curved
+            return g
+
+        elevation = obs_elevation(self.obs)
+        if elevation is None or not np.any(elevation):
+            return design(0.0, slice(None))
+        return _by_levels(elevation, TOPOGRAPHY_STEP, self.obs.n, design)
 
     def _basis_arc(self):
         """Each basis function's arc length along its fault."""
@@ -460,14 +586,19 @@ class InterseismicInversion(SlipInversion):
         return np.array([np.degrees(np.arctan2(across[on].sum(), abs((areas * normals[:, 2])[on].sum()))) if on.any() else np.nan
                          for *_, on in self._segment_elements()])
 
+    def _per_fault(self, name, value):
+        """`value` for each fault: `True`, `False` or `None`."""
+        wanted = [value] * len(self.faults) if value is None or isinstance(value, (bool, np.bool_)) else list(value)
+        if len(wanted) != len(self.faults):
+            raise ValueError(f"{name} has {len(wanted)} entries for {len(self.faults)} faults")
+        return wanted
+
     def _dip_slip_segments(self, dip_slip):
         """The least horizontal part of the dip vector each segment's dip-slip is worked out with, NaN where it takes none.
 
         A steep patch of a dipping segment is held to it: `rate / cos(dip)` grows without limit there.
         """
-        wanted = [dip_slip] * len(self.faults) if dip_slip is None or isinstance(dip_slip, (bool, np.bool_)) else list(dip_slip)
-        if len(wanted) != len(self.faults):
-            raise ValueError(f"dip_slip has {len(wanted)} entries for {len(self.faults)} faults")
+        wanted = self._per_fault("dip_slip", dip_slip)
         limit = np.cos(np.radians(MAX_DIP_FOR_DIP_SLIP))
         out = []
         for (f, start, end, left, right, _), dip in zip(self._segment_elements(), self.segment_dips()):
@@ -478,19 +609,31 @@ class InterseismicInversion(SlipInversion):
             out.append(min(limit, np.cos(np.radians(dip))) if takes else np.nan)
         return np.array(out)
 
+    def _opening_segments(self, opening, dip_slip):
+        """Whether each segment takes the motion across it as opening."""
+        wanted, slips = self._per_fault("opening", opening), self._per_fault("dip_slip", dip_slip)
+        for f, (opens, takes) in enumerate(zip(wanted, slips)):
+            if opens and takes:
+                raise ValueError(f"fault {f}: the motion across it is dip-slip or opening, not both")
+        segments = [(f, left != right) for f, _, _, left, right, _ in self._segment_elements()]
+        out = np.array([bool(wanted[f]) or (wanted[f] is None and not np.isfinite(least))
+                        for (f, _), least in zip(segments, self._least_lean)])
+        self._least_lean[out] = np.nan
+        if out.any() and _opening_engine(self.engine) is None:
+            name = getattr(self.engine, "name", type(self.engine).__name__)
+            if any(wanted):
+                raise ValueError(f"opening: the {name!r} engine gives slip only; the half-space and layered engines open too")
+            left = sorted({f for (f, moves), opens in zip(segments, out) if opens and moves})
+            if left:
+                warnings.warn(f"the {name!r} engine gives slip only, so the motion across steep fault(s) {left} stays a step in "
+                              "velocity at the trace (`across_rate` in fault_table); opening=False says so without this warning",
+                              RuntimeWarning, stacklevel=3)
+            out[:] = False
+        return out
+
     def _fault_axes(self):
         """Each basis function's map position and unit strike and dip vectors."""
-        mesh = self.mesh
-        normals = mesh.normals
-        strike = np.cross([0.0, 0.0, 1.0], normals)
-        strike = strike / np.linalg.norm(strike, axis=1, keepdims=True)
-        dip = np.cross(normals, strike)
-        if self.basis.name == "element":
-            return mesh.centroids, strike, dip
-        scatter = self.basis.projection().T
-        weighted = [np.asarray(scatter @ (mesh.areas[:, None] * v)) for v in (strike, dip)]
-        strike, dip = (v / np.linalg.norm(v, axis=1, keepdims=True) for v in weighted)
-        return mesh.nodes, strike, dip
+        return _fault_axes(self.mesh, self.basis)
 
     def _segment_masks(self):
         """`(fault, start, end, left, right, on)` per segment: `on` picks its basis functions, each in one segment."""
@@ -520,16 +663,17 @@ class InterseismicInversion(SlipInversion):
         the frame's axes, `strain` (`{block: (exx, exy, eyy)}`) included where given. `V_s`
         is its component along the element's own strike vector, so negative on a right-lateral
         fault. `V_d` is the dip-slip whose horizontal part matches the component across the
-        fault, on the segments that take any (`dip_slip=`), and zero on the others. A dipping
-        segment's patches steeper than `MAX_DIP_FOR_DIP_SLIP` get less, down to none at upright.
+        fault, on the segments that take any (`dip_slip=`). A dipping segment's patches steeper
+        than `MAX_DIP_FOR_DIP_SLIP` get less, down to none at upright. On the segments that open
+        (`opening=`) it is that component itself, positive apart, and on any others zero.
         """
         relative, strike, dip = self._relative_motion(poles, strain)
         v_s = np.einsum("ij,ij->i", relative, strike[:, :2])
-        across = np.einsum("ij,ij->i", relative, dip[:, :2])
-        v_d = np.zeros_like(v_s)
+        down = np.einsum("ij,ij->i", relative, dip[:, :2])
+        v_d = np.where(self.opens, np.sum(relative * _apart(strike), axis=1), 0.0)
         for (*_, on), least in zip(self._segment_masks(), self._least_lean):
             if np.isfinite(least):
-                v_d[on] = across[on] / np.maximum(np.sum(dip[on, :2] ** 2, axis=1), least ** 2)
+                v_d[on] = down[on] / np.maximum(np.sum(dip[on, :2] ** 2, axis=1), least ** 2)
         return v_s, v_d
 
     def _relative_motion(self, poles, strain=None):
@@ -602,8 +746,9 @@ class InterseismicInversion(SlipInversion):
         """Solve for the back-slip within a coupling range; returns an `InterseismicModel`.
 
         `coupling` is the range allowed, default fully creeping to fully locked; `None`
-        leaves the back-slip to `strike` and `dip`. `rate` is `(V_s, V_d)`, m/yr,
-        scalars or one per basis function: the long-term slip, fixed. `sides=("bottom",)`
+        leaves the back-slip to `strike` and `dip`, whose second range is the opening's too.
+        `rate` is `(V_s, V_d)`, m/yr, scalars or one per basis function: the long-term slip,
+        fixed, `V_d` positive apart where the fault opens. `sides=("bottom",)`
         frees the fault's ends, for ends a junction joins.
 
         Without `rate`, the long-term slip comes from the blocks, and the bound that
@@ -654,8 +799,10 @@ class InterseismicInversion(SlipInversion):
     def _model(self, x, result, smoothing, smooth_matrix, options):
         options = dict(options)
         options.update(block_centres=self.block_centres, frame_looks=self.use_frame_looks,
-                       faults=self.faults, boundary_scale=self.boundary_scale,
-                       dip_slip=None if self.faults is None else np.isfinite(self._least_lean).tolist())
+                       faults=self.faults, boundary_scale=self.boundary_scale, lift=self.lift,
+                       dip_slip=None if self.faults is None else np.isfinite(self._least_lean).tolist(),
+                       opening=None if self.faults is None else self._segment_opens.tolist(),
+                       opens=None if self.opens is None else self.opens.tolist())
         return InterseismicModel(self, x, result, smoothing, smooth_matrix, options)
 
     def __repr__(self):
@@ -667,12 +814,34 @@ class InterseismicInversion(SlipInversion):
 class InterseismicModel(SlipModel):
     """A solved `InterseismicInversion`.
 
-    `strike_slip` and `dip_slip` are the **back-slip**
+    `strike_slip`, `dip_slip` and `opening` are the **back-slip**
     (m/yr); `moment()` is the moment deficit rate, N m/yr. `moment_magnitude` is one
-    year's worth, so rarely worth reading.
+    year's worth, so rarely worth reading. Opening is what holds the blocks' motion across a
+    steep fault, not slip an earthquake gives back: the moment, `deficit_rate`, the figures and
+    the text files leave it out, `coupling` and every prediction have it.
     """
 
     long_term_slip = None
+
+    @property
+    def _opens(self):
+        opens = self.options.get("opens")
+        return np.zeros(self.basis.n_basis, dtype=bool) if opens is None else np.asarray(opens, dtype=bool)
+
+    @property
+    def dip_slip(self):
+        """The back-slip's dip-slip per basis function, m/yr: zero where the fault opens."""
+        return np.where(self._opens, 0.0, self._across)
+
+    @dip_slip.setter
+    def dip_slip(self, across):
+        # Whoever reads a parameter vector into a model hands over its whole second component.
+        self._across = np.asarray(across, dtype=float)
+
+    @property
+    def opening(self):
+        """The back-slip's opening per basis function, m/yr, positive apart: zero where the fault takes dip-slip."""
+        return np.where(self._opens, self._across, 0.0)
 
     @classmethod
     def load(cls, path):
@@ -690,12 +859,66 @@ class InterseismicModel(SlipModel):
         v_s, v_d = self.long_term_slip
         squared = v_s ** 2 + v_d ** 2
         with np.errstate(invalid="ignore", divide="ignore"):
-            return np.where(squared > 0, -(self.strike_slip * v_s + self.dip_slip * v_d) / squared, np.nan)
+            return np.where(squared > 0, -(self.strike_slip * v_s + self._across * v_d) / squared, np.nan)
 
     @property
     def deficit_rate(self):
-        """The back-slip's magnitude per basis function, m/yr."""
+        """The back-slip's magnitude per basis function, m/yr, opening left out."""
         return self.slip_magnitude
+
+    def _split(self):
+        """`(rest, vectors)`: the model without the basis functions that open, and their horizontal slip, `(n_basis, 2)`."""
+        from .uncertainty import with_solution
+
+        opens, x = self._opens, self.x.copy()
+        x[:2 * opens.size][np.tile(opens, 2)] = 0.0
+        strike = _fault_axes(self.mesh, self.basis)[1]
+        vectors = self.strike_slip[:, None] * strike[:, :2] + self.opening[:, None] * _apart(strike)
+        return with_solution(self, x), np.where(opens[:, None], vectors, 0.0)
+
+    def _level_field(self, x, y, basis, vectors):
+        """East, north and up, `(npts, 3)`, of one horizontal slip vector per function of `basis`, in the frame's axes."""
+        turned, out = _on_elements(self.mesh.normals), np.zeros((x.size, 3))
+        owners = self.mesh.triangles if basis.name == "node" else np.arange(self.mesh.n_elements)[:, None]
+        elements = np.flatnonzero(np.any(vectors[owners] != 0.0, axis=(1, 2)))
+        for e, k, field in _element_slips(_opening_engine(self._inversion.engine), self.mesh, basis, elements, x, y):
+            strike, dip, opening = vectors[k] @ turned[e]
+            out += strike * field[:, 0]
+            out += (dip * field[:, 1] + opening * field[:, 2]) * (1.0, 1.0, float(self.options.get("lift", False)))
+        return np.column_stack(geographic_enu(self.mesh.frame, x, y, *out.T)) if self.frame_rotated else out
+
+    def forward(self, x, y, look=None):
+        """The back-slip's velocity at arbitrary points, as `SlipModel.forward`, opening included."""
+        if not self._opens.any():
+            return super().forward(x, y, look)
+        rest, vectors = self._split()
+        out = super(InterseismicModel, rest).forward(x, y, look)
+        x, y = (np.asarray(v, dtype=float).ravel() for v in (x, y))
+        field = self._level_field(x, y, self.basis, vectors)
+        return out + (field if look is None else np.sum(field * np.column_stack([np.ravel(v) for v in look]), axis=1))
+
+    def surface_displacement(self, *args, **kwargs):
+        """The back-slip's velocity field on a grid, as `SlipModel.surface_displacement`, opening included."""
+        if not self._opens.any():
+            return super().surface_displacement(*args, **kwargs)
+        rest, vectors = self._split()
+        ds = super(InterseismicModel, rest).surface_displacement(*args, **kwargs)
+        x, y = (v.ravel() for v in np.meshgrid(ds["x"].values, ds["y"].values))
+        at = np.flatnonzero(np.isfinite(ds["ux"].values.ravel()))
+        means = np.column_stack([self.basis.element_values(v) for v in vectors.T])
+        for name, values in zip(("ux", "uy", "uz"), self._level_field(x[at], y[at], ElementBasis(self.mesh), means).T):
+            total = ds[name].values.ravel()
+            total[at] += values.astype(np.float32)
+            ds[name] = (ds[name].dims, total.reshape(ds[name].shape), ds[name].attrs)
+        return ds
+
+    def to_dataset(self):
+        """`SlipModel.to_dataset`, with the opening beside the slip where a fault takes any."""
+        ds = super().to_dataset()
+        if self._opens.any():
+            ds["opening"] = ("element", self.basis.element_values(self.opening))
+            ds["coefficient_opening"] = ("basis", self.opening)
+        return ds
 
     def _rotation_slice(self):
         names = [i for i, label in enumerate(self.ramp_labels) if str(label).startswith("block:")]
@@ -729,10 +952,11 @@ class InterseismicModel(SlipModel):
         """One row per fault segment: its arc range, blocks, dip, long-term rates, coupling and moment deficit.
 
         Rates in mm/yr, in the package's sign (negative strike-slip is right-lateral);
-        `across_rate` is the blocks' motion across the segment (positive apart), which only a
-        segment with a `dip_rate` takes up. `coupling` is the mean over all of the segment's
-        nodes, whatever their depth, and `moment` the deficit rate of the back-slip on them,
-        N m/yr. A saved model reads this only with its inversion.
+        `across_rate` is the blocks' motion across the segment (positive apart) and `across_as`
+        what takes it up: `"dip-slip"` (at `dip_rate`), `"opening"` or `"nothing"`, a step in
+        velocity. `coupling` is the mean over all of the segment's nodes, whatever their depth,
+        and `moment` the deficit rate of the back-slip on them, N m/yr. A saved model reads this
+        only with its inversion.
         """
         import pandas as pd
 
@@ -745,9 +969,11 @@ class InterseismicModel(SlipModel):
         coupling = self.coupling
         n = self.basis.n_basis
         relative, strike, _ = inversion._relative_motion(self.poles, self.strain)
-        apart = relative[:, 0] * strike[:, 1] - relative[:, 1] * strike[:, 0]
+        apart = np.sum(relative * _apart(strike), axis=1)
+        v_d = np.where(inversion.opens, 0.0, v_d)
+        kinds = np.where(inversion._segment_opens, "opening", np.where(np.isfinite(inversion._least_lean), "dip-slip", "nothing"))
         rows = []
-        for (fault, start, end, left, right, on), dip in zip(inversion._segment_masks(), inversion.segment_dips()):
+        for (fault, start, end, left, right, on), dip, kind in zip(inversion._segment_masks(), inversion.segment_dips(), kinds):
             mask = np.r_[on, on].astype(float)
             x = np.r_[self.x[:2 * n] * mask, self.x[2 * n:]]
             rows.append(dict(fault=fault, arc_start_km=start / 1e3, arc_end_km=end / 1e3, left=left, right=right, dip=dip,
@@ -755,7 +981,7 @@ class InterseismicModel(SlipModel):
                              strike_rate_min=1e3 * float(v_s[on].min()) if on.any() else np.nan,
                              strike_rate_max=1e3 * float(v_s[on].max()) if on.any() else np.nan,
                              dip_rate=1e3 * float(v_d[on].mean()) if on.any() else np.nan,
-                             across_rate=1e3 * float(apart[on].mean()) if on.any() else np.nan,
+                             across_rate=1e3 * float(apart[on].mean()) if on.any() else np.nan, across_as=str(kind),
                              coupling=float(np.nanmean(coupling[on])) if on.any() and np.isfinite(coupling[on]).any() else np.nan,
                              moment=with_solution(self, x).moment()))
         return pd.DataFrame(rows)

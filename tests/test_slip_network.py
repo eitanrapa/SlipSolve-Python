@@ -14,6 +14,7 @@ from slipsolve.interseismic import EulerPole, _axes_at, _position, _strain_vecto
 # main fault is one block; a wedge lies between its northern half and the branch; the rest is east.
 MAIN = np.array([[-120.0, 35.0], [-120.0, 37.5]])
 BRANCH = np.array([[-120.0, 36.0], [-119.6, 37.5]])
+BRANCH_STRIKE = np.degrees(np.arctan2(0.4 * np.cos(np.radians(36.75)), 1.5))      # east of north
 DEPTH = 20e3
 WEDGE = ([-120.0, -119.2, -120.0], [36.0, 39.0, 39.0])
 WEST = ([-130.0, -120.0, -120.0, -130.0], [30.0, 30.0, 40.0, 40.0])
@@ -71,7 +72,7 @@ VELOCITIES = {"west": (0.0, -0.030), "wedge": (0.0, -0.012), "east": (0.0, 0.0)}
 
 def test_a_segment_change_changes_the_rate_at_it(network):
     inv, poles, _ = _rigid_data(network, VELOCITIES)
-    v_s, v_d = inv.long_term_slip(poles)
+    v_s, v_a = inv.long_term_slip(poles)
     labels = inv.fault_labels()
     s = inv.mesh.params[:, 0]
     main = labels == 0
@@ -80,7 +81,10 @@ def test_a_segment_change_changes_the_rate_at_it(network):
     # West moving south past its neighbour, on the trace's left, is left-lateral: positive here.
     assert np.allclose(v_s[south_part], 0.030, atol=1e-3)
     assert np.allclose(v_s[north_part], 0.018, atol=1e-3)
-    assert np.all(v_d == 0.0), "vertical faults take no dip-slip rate"
+    assert inv.opens.all(), "vertical faults take no dip-slip"
+    # The branch leans east of north, so the wedge, moving south on its west, runs into the east block.
+    assert np.abs(v_a[main]).max() < 1e-3
+    assert v_a[labels == 1].mean() == pytest.approx(-v_s[labels == 1].mean() * np.tan(np.radians(BRANCH_STRIKE)), rel=0.05)
     # Each node is in one segment: the rate steps at the junction, and does not blend.
     assert set(np.round(1e3 * v_s[main], -1)) <= {20.0, 30.0}
 
@@ -103,11 +107,10 @@ def test_rates_close_at_a_junction(network):
 def test_the_network_recovers_planted_rotation_and_coupling(network):
     """All three faults locked to 10 km, ends free: the rates, the blocks and the depth come back."""
     inv, poles, rotation = _rigid_data(network, VELOCITIES)
-    n = inv.basis.n_basis
-    v_s, _ = inv.long_term_slip(poles)
+    v_s, v_a = inv.long_term_slip(poles)
     z = inv.mesh.params[:, 1]
     coupling = np.clip((z + 12e3) / 4e3, 0.0, 1.0)
-    data = rotation + inv.g[:, :n] @ (-coupling * v_s)
+    data = rotation + inv.g @ np.r_[-coupling * v_s, -coupling * v_a]
     solved = _with_data(inv, data).solve(smoothing=3e2, sides=("bottom",))
     table = solved.fault_table()
     assert list(table["left"]) == ["west", "west", "wedge"] and list(table["right"]) == ["east", "wedge", "east"]
@@ -127,9 +130,7 @@ def test_the_network_recovers_planted_rotation_and_coupling(network):
 
 def test_freeing_the_ends_is_what_sides_does(network):
     inv, poles, rotation = _rigid_data(network, VELOCITIES)
-    n = inv.basis.n_basis
-    v_s, _ = inv.long_term_slip(poles)
-    data = rotation + inv.g[:, :n] @ (-0.8 * v_s)
+    data = rotation + inv.g @ (-0.8 * np.concatenate(inv.long_term_slip(poles)))
     solved = _with_data(inv, data).solve(smoothing=3e2, sides=("bottom",))
     pinned = _with_data(inv, data).solve(smoothing=3e2)
     labels, s, z = inv.fault_labels(), inv.mesh.params[:, 0], inv.mesh.params[:, 1]
