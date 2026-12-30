@@ -20,11 +20,9 @@ dependencies = [
     "scipy",
     # 2025.6.1 is the oldest xarray that passes the tests with zarr 3 (2025.1.2 cannot read its stores).
     "xarray>=2025.6.1",
-    # SlipModel.save and the resample cache write Zarr. xarray 2026.9 dropped
-    # zarr 2, so zarr 3 is required wherever it installs (Python 3.11 and later);
-    # Python 3.10 gets zarr 2 and an older xarray. The code runs on both.
-    "zarr>=3.1; python_version >= '3.11'",
-    "zarr>=2.18; python_version < '3.11'",
+    # SlipModel.save and the resample cache write Zarr; the code runs on zarr 2 and 3. xarray 2026.9 dropped zarr 2, so
+    # an environment that another package holds to zarr 2 (nisar_tools does) needs an older xarray.
+    "zarr>=2.18",
     # _geo.read_grd opens GMT 6 .grd files (HDF5-backed NetCDF-4) through h5py.
     "h5py",
     # _geo.py only: the .rio accessor, for writing GMT .grd exports.
@@ -32,8 +30,9 @@ dependencies = [
     "pyproj",
     "matplotlib",
     # The compiled dislocation kernels (slipsolve._tde_numba). The code runs without them, on numpy, several times
-    # slower; numba tends to support a new Python some months late.
-    "numba>=0.59; python_version < '3.15'",
+    # slower; numba tends to support a new Python some months late, and pip has none for Macs with an Intel processor
+    # (conda-forge does).
+    "numba>=0.59; python_version < '3.15' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     # Holds BLAS to its share of the cores while the package's own threads run.
     "threadpoolctl>=3",
 ]

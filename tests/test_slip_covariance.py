@@ -27,6 +27,7 @@ from slipsolve import (
     CovarianceModel,
     FaultMesh,
     FaultTrace,
+    LocalFrame,
     Observations,
     SlipInversion,
 )
@@ -841,3 +842,20 @@ def test_reml_fits_every_track_unless_told_which():
     assert all(isinstance(m, CovarianceModel) for m in fits.values())
     with pytest.raises(ValueError, match="values for"):
         C.fit_reml(obs, values_a, ramp="linear")
+
+
+def test_stations_keep_their_own_errors():
+    """What good and poor stations leave unexplained beyond their own errors is shared between them; the errors are
+    not."""
+    rng = np.random.default_rng(3)
+    std = np.where(np.arange(300) % 5 == 0, 0.02, 0.0015)
+    x, y = np.repeat(rng.uniform(-3e4, 3e4, (2, 100)), 3, axis=1)
+    obs = Observations.from_points(x, y, np.zeros(300), np.tile(np.eye(3), (100, 1)), std, name="gnss",
+                                   frame=LocalFrame(-68.4, 10.5), epsg=None)
+    model = C.residual_noise(obs, rng.normal(0.0, np.hypot(std, 0.003)))["gnss"]
+    assert model.stated and model.sill == 0
+    assert np.sqrt(model.nugget) == pytest.approx(0.003, rel=0.2)
+    np.testing.assert_allclose(np.diag(C.observation_covariance(obs, model)), std ** 2 + model.nugget)
+    assert CovarianceModel.from_dict(model.to_dict()) == model
+    # fitted within their errors: nothing to add
+    assert C.residual_noise(obs, 0.5 * std)["gnss"].nugget == 0

@@ -24,7 +24,9 @@ the distributed inversion from (`slipsolve.auto`).
     trace = rect.trace()              # the up-dip projection of the rectangle to the surface
 """
 
+import copy
 from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations_with_replacement, permutations, product, repeat
 
 import numpy as np
 from scipy.linalg import cholesky, solve_triangular
@@ -32,7 +34,7 @@ from scipy.optimize import least_squares
 
 from ._tde import compiled
 from ._threads import shared_blas, thread_count
-from .covariance import CovarianceModel, observation_covariance, residual_noise
+from .covariance import CovarianceModel, beyond_stated, observation_covariance, residual_noise
 from .inversion import obs_elevation
 from .regularize import ramp_columns
 from .sampling import cell_points
@@ -42,10 +44,19 @@ from .trace import FaultTrace, _arc_length
 SOURCES = {"shear": (0, 1), "opening": (2,), "mixed": (0, 1, 2)}
 
 #: Evidence (natural log) both together must gain over shear alone or opening alone to be chosen, and the smallest share
-#: of the motion (slip plus opening) each must have: one uniform rectangle's misfit can favour a trace of the other.
+#: of the motion (slip plus opening) each must have: one uniform rectangle's misfit can favour a trace of the other. The
+#: more samples, the more a rectangle that is not quite the source gains by chance: so the gain grows with them.
 MIXED_GAIN = 5.0
+MIXED_GAIN_PER_SAMPLE = 0.03
 MIXED_SHARE = 0.1
 WORTHWHILE = 0.5       # what a hunt finds replaces the search's rectangle only if it is better by more than this
+
+#: What a sample of a map is taken to be known to before the noise is estimated, m. Stations come with their errors.
+FIRST_NOISE = 0.005
+
+#: How much of each sample's own signal counts as noise while several sources are looked for together (`_soften`). Each
+#: finds pairs of simulated sources that the other misses.
+SOFT_SHARES = (1.0, 0.3)
 
 #: The dip range, degrees.
 DIP_RANGE = (5.0, 175.0)
@@ -213,6 +224,12 @@ def _sight(x, y, look, elevation, points, params, nu):
     return points.average(np.einsum("pscn,cn->psn", u, look[:, points.rows]), axis=2)
 
 
+def _free_columns(obs, ramp, beside=None):
+    """`(n, m)`: the ramps' columns, and those of the motions `beside`, whose size is free too."""
+    columns, _ = ramp_columns(obs, ramp)
+    return columns if beside is None else np.column_stack([columns, beside])
+
+
 def _times_transposed_lower(v, w, block=96):
     """`v @ w.T` for lower-triangular `w`, by columns in blocks, each needing only the samples before its end: half
     the arithmetic of the full product, and most of the cost of a rectangle's likelihood."""
@@ -224,9 +241,10 @@ def _times_transposed_lower(v, w, block=96):
 
 
 class _Data:
-    """The samples as the sampler sees them: whitened by the noise, with the ramps' column space projected out."""
+    """The samples as the sampler sees them: whitened by the noise, with the column space of the ramps, and of what
+    lies `beside`, projected out."""
 
-    def __init__(self, obs, ramp, noise, slip_sigma, nu=0.25, points=None, pool=None, pool_size=1):
+    def __init__(self, obs, ramp, noise, slip_sigma, nu=0.25, points=None, pool=None, pool_size=1, beside=None):
         ds = obs.ds
         self.obs, self.ramp, self.nu = obs, ramp, nu
         self.pool, self.pool_size = pool, pool_size       # threads to evaluate and refine rectangles with
@@ -251,10 +269,10 @@ class _Data:
                     self.blocks.append((rows, 1.0 / np.sqrt(np.diag(cd))))
             else:
                 self.blocks.append((rows, 1.0 / np.asarray(model, dtype=float)))
-        columns, _ = ramp_columns(obs, ramp)
+        columns = _free_columns(obs, ramp, beside)
         self.q = None
         if columns.shape[1]:
-            self.q = np.linalg.qr(self.whiten(columns.T).T)[0].T   # orthonormal rows spanning the ramps
+            self.q = np.linalg.qr(self.whiten(columns.T).T)[0].T   # orthonormal rows spanning them
         self.d = self.project(self.whiten(np.asarray(ds["los"].values, dtype=float)))
 
     def whiten(self, v):
@@ -290,6 +308,8 @@ class _Data:
 class _Box:
     """The prior: uniform in the centre's position, the top edge's depth, ln length, ln width, strike and dip."""
 
+    dips = DIP_RANGE
+
     def __init__(self, obs, max_depth=None, region=None, length=None, width=None):
         x = np.asarray(obs.ds["x"].values, dtype=float)
         y = np.asarray(obs.ds["y"].values, dtype=float)
@@ -305,15 +325,21 @@ class _Box:
     def bounds(self):
         """Box bounds in `(x, y, top, ln length, ln width, strike, dip)`."""
         low = [self.region[0], self.region[2], 0.0, np.log(self.length[0]), np.log(self.width[0]), -np.inf,
-               DIP_RANGE[0]]
+               self.dips[0]]
         high = [self.region[1], self.region[3], self.max_depth, np.log(self.length[1]), np.log(self.width[1]), np.inf,
-                DIP_RANGE[1]]
+                self.dips[1]]
         return np.array(low), np.array(high)
+
+    def held(self, steep):
+        """The same box for steep rectangles only (dips above 45 degrees), or for flat ones only."""
+        box = copy.copy(self)
+        box.dips = (45.0, 135.0) if steep else (DIP_RANGE[0], 45.0)       # flat ones dip to the left of any strike
+        return box
 
     def draw(self, n, rng):
         """`n` rectangles `(x, y, centre depth, ln length, ln width, strike, dip)` from the prior."""
         low, high = self.bounds()
-        low[5], high[5] = 0.0, 180.0
+        low[5], high[5] = 0.0, 360.0 if self.dips[1] < 90.0 else 180.0
         q = rng.uniform(low, high, size=(n, 7))
         return self.from_top(q)
 
@@ -342,6 +368,13 @@ def _physical(theta):
     """`(x, y, depth, length, width, strike, dip)` from the sampled `(x, y, depth, ln length, ln width, ...)`."""
     out = np.array(theta, dtype=float)
     out[..., 3:5] = np.exp(out[..., 3:5])
+    return out
+
+
+def _unphysical(params):
+    """`_physical` undone."""
+    out = np.array(params, dtype=float)
+    out[..., 3:5] = np.log(out[..., 3:5])
     return out
 
 
@@ -412,8 +445,10 @@ def _polish(data, box, theta, components):
     return refined[order], value[order]
 
 
-def _hung(box, obs, trace):
-    """Rectangles hung from `trace`: the top edge along it, at the surface, at a range of dips and widths."""
+def _hung(box, obs, trace, dips=(20.0, 40.0, 55.0, 70.0, 82.0, 98.0, 110.0, 125.0, 140.0, 160.0),
+          widths=(2e3, 5e3, 10e3, 18e3), stretches=((0.0, 1.0),)):
+    """Rectangles hung from `trace`: the top edge along it, at the surface, at a range of dips and widths. `stretches`
+    are the parts of the trace they take: `(centre, length)` as shares of its length, the centre from its middle."""
     x, y = trace.to_local(obs.frame)
     s = _arc_length(x, y)
     t = np.linspace(0.0, s[-1], 101)
@@ -428,10 +463,12 @@ def _hung(box, obs, trace):
     left = np.array([-axis[1], axis[0]])
     length = float(np.clip(np.ptp(along), *box.length))
     out = []
-    for dip in (20.0, 40.0, 55.0, 70.0, 82.0, 98.0, 110.0, 125.0, 140.0, 160.0):
-        for width in np.clip((2e3, 5e3, 10e3, 18e3), *box.width):
-            position = centre + 0.5 * width * np.cos(np.radians(dip)) * left
-            out.append([position[0], position[1], 0.0, np.log(length), np.log(width), strike, dip])
+    for dip in dips:
+        for width in np.clip(widths, *box.width):
+            for middle, share in stretches:
+                position = centre + middle * length * axis + 0.5 * width * np.cos(np.radians(dip)) * left
+                part = np.clip(share * length, *box.length)
+                out.append([position[0], position[1], 0.0, np.log(part), np.log(width), strike, dip])
     return box.from_top(np.array(out))
 
 
@@ -448,9 +485,38 @@ def _distinct(theta, keep):
     return theta[picked]
 
 
+def _motions(data, theta, components):
+    """The motion of each of the rectangles `theta` `(p, 7)` per metre of slip, as orthonormal rows: `(p, k, n)`."""
+    def one(part):
+        return _orthonormal(data.design(_physical(part))[:, components])
+
+    parts = [theta[i:i + 100] for i in range(0, len(theta), 100)]
+    if data.pool is None:
+        return np.concatenate([one(part) for part in parts])
+    with shared_blas(data.pool_size):
+        return np.concatenate(list(data.pool.map(one, parts)))
+
+
+def _likelihood(data, theta, components):
+    """The log likelihood of each rectangle of `theta` `(p, 7)`, or of each set of `k` rectangles `(p, k, 7)`, for which
+    `components` holds `k` lists."""
+    if theta.ndim == 2:
+        return _evaluate(data, theta, components, chunk=30)[0]                 # even shares for 2 or 4 threads
+
+    def one(part):
+        return data.solve(np.concatenate([data.design(_physical(part[:, k]))[:, own]
+                                          for k, own in enumerate(components)], axis=1))[0]
+
+    parts = [theta[i:i + 30] for i in range(0, len(theta), 30)]
+    if data.pool is None:
+        return np.concatenate([one(part) for part in parts])
+    with shared_blas(data.pool_size):
+        return np.concatenate(list(data.pool.map(one, parts)))
+
+
 def _evolve(data, box, theta, components, rng, members=120, rounds=50):
-    """The best rectangles of `theta` `(p, 7)` bred into better ones (differential evolution): `(members, 7)`, best
-    first.
+    """The best rectangles of `theta` `(p, 7)`, or sets of rectangles `(p, k, 7)`, bred into better ones (differential
+    evolution): `members` of them, best first.
 
     Least squares goes up to the nearest maximum, and the likelihood of rectangles has many. Where one reaches the
     surface it is also ragged, stepping each time its trace passes a sample, so that derivatives mislead. Here, round
@@ -458,35 +524,41 @@ def _evolve(data, box, theta, components, rng, members=120, rounds=50):
     is kept if it fits better: nothing is differentiated."""
     low, high = box.bounds()
     jitter = np.array([8.0, 8.0, 5.0, 2e-3, 3e-3, 0.04, 0.1])          # keeps a crowded population from seizing
-    value = _evaluate(data, theta, components, chunk=30)[0]
+    value = _likelihood(data, theta, components)
     order = np.argsort(value)[::-1][:members]
     theta, value = theta[order], value[order]
     # one chart of strikes, that of the best, so that differences between members mean something
-    q = box.to_top(_wrap(theta, _circular_centre(theta[:10, 5])))
+    q = box.to_top(_wrap(theta, _circular_centre(theta[:10, ..., 5])))
     n = len(q)
     for _ in range(rounds):
         leader = q[np.argsort(value)[::-1][rng.integers(max(n // 10, 1), size=n)]]
         a, b = rng.integers(n, size=(2, n))
         trial = q + 0.6 * (leader - q) + 0.6 * (q[a] - q[b]) + jitter * rng.standard_normal(q.shape)
         trial = np.clip(np.where(rng.uniform(size=q.shape) < 0.9, trial, q), low, high)
-        new = _evaluate(data, box.from_top(trial), components, chunk=30)[0]     # even shares for 2 or 4 threads
+        new = _likelihood(data, box.from_top(trial), components)
         better = new > value
         q[better], value[better] = trial[better], new[better]
     return _wrap(box.from_top(q[np.argsort(value)[::-1]]), 90.0)
 
 
-def _search(data, box, components, rng, draws=6000, keep=16, hung=None):
-    """The best rectangles found from random draws, and from the rectangles `hung` on a trace, refined by least
-    squares: `(theta, loglike, pool)`, best first; `pool` is the best draws, unrefined."""
-    theta = box.draw(draws, rng)
-    # half the positions near the strongest signal, so a small source in a large scene is not missed
+def _draws(data, box, rng, n):
+    """`n` rectangles from the prior, half of them near the strongest signal, so that a small source in a large scene is
+    not missed."""
+    theta = box.draw(n, rng)
     signal = np.abs(data.d)
     weight = signal ** 2 / np.sum(signal ** 2)
-    half = draws // 2
+    half = n // 2
     at = rng.choice(data.x.size, size=half, p=weight)
     spread = 0.05 * (box.region[1] - box.region[0])
     theta[:half, 0] = np.clip(data.x[at] + spread * rng.standard_normal(half), *box.region[:2])
     theta[:half, 1] = np.clip(data.y[at] + spread * rng.standard_normal(half), *box.region[2:])
+    return theta
+
+
+def _search(data, box, components, rng, draws=6000, keep=16, hung=None):
+    """The best rectangles found from random draws, and from the rectangles `hung` on a trace, refined by least
+    squares: `(theta, loglike, pool)`, best first; `pool` is the best draws, unrefined."""
+    theta = _draws(data, box, rng, draws)
     loglike, _, _ = _evaluate(data, theta, components, chunk=200)
 
     # refine the best few that differ from each other
@@ -521,7 +593,7 @@ def _canonical(theta):
 def _circular_centre(strike, weight=None):
     angle = np.radians(2.0 * strike)
     weight = np.ones_like(angle) if weight is None else weight
-    return 0.5 * np.degrees(np.arctan2(np.sum(weight * np.sin(angle)), np.sum(weight * np.cos(angle))))
+    return 0.5 * np.degrees(np.arctan2(np.sum(weight * np.sin(angle), axis=0), np.sum(weight * np.cos(angle), axis=0)))
 
 
 def _smc(data, box, components, rng, particles=1000, seeds=None, verbose=False, max_moves=20):
@@ -599,7 +671,8 @@ class RectangleInversion:
         obs: The `slipsolve.sampling.Observations` (rasters and stations). Sample them without a trace.
         source: `"shear"` (slip only), `"opening"` (opening only: a dike or sill), `"mixed"` (both), or `"auto"`
             (the default): shear or opening, whichever explains the data better, and both only if that gains
-            `MIXED_GAIN` in log likelihood and each is at least `MIXED_SHARE` of the motion.
+            `MIXED_GAIN` in log likelihood, or `MIXED_GAIN_PER_SAMPLE` for each sample if that is more, and each is at
+            least `MIXED_SHARE` of the motion.
         ramp: Nuisance terms per track; by default a linear ramp for each raster track and none for stations.
         covariance: `"auto"` (default) estimates a correlated noise model per raster track from the residuals of the
             best rectangle, and takes each station's standard deviation, inflated if the fit is worse than that. A
@@ -617,11 +690,16 @@ class RectangleInversion:
             cores, or `SLIPSOLVE_THREADS`), up to 8. The result does not depend on it.
         trace: A `FaultTrace` where the source reaches the surface, if a step in the data shows one. The search
             also starts from rectangles hung from it. It is not a prior: the result may leave it.
+        hold: Take only rectangles whose top edge lies along `trace`, the best of a grid of dips, widths and stretches
+            of it. For one fault among several: what the others leave unexplained can outweigh its own signal, and a
+            free search goes there.
+        beside: `(n, m)` motions of other sources at the samples, one column each, whose size is free as the ramps' is.
+        start: `(p, 7)` rectangles the search also starts from, as `rectangle_enu`'s `params`.
     """
 
     def __init__(self, obs, *, source="auto", ramp=None, covariance="auto", max_depth=None, region=None,
                  length=None, width=None, slip_sigma=None, particles=1000, nu=0.25, seed=0, workers=None,
-                 trace=None):
+                 trace=None, hold=False, beside=None, start=None):
         if source != "auto" and source not in SOURCES:
             raise ValueError(f"source must be 'auto', 'shear', 'opening' or 'mixed', got {source!r}")
         if obs.ds.attrs.get("frame") is None:
@@ -630,7 +708,10 @@ class RectangleInversion:
         self.ramp = default_ramp(obs) if ramp is None else ramp
         self.covariance, self.nu = covariance, float(nu)
         self.box = _Box(obs, max_depth, region, length, width)
-        self.trace = trace
+        if hold and (trace is None or particles or not isinstance(covariance, str)):
+            raise ValueError("hold=True takes a trace, no particles, and estimates the noise itself")
+        self.trace, self.hold = trace, bool(hold)
+        self.beside, self.start = beside, start
         if slip_sigma is None:
             los = np.asarray(obs.ds["los"].values, dtype=float)
             track = np.asarray(obs.ds["track"].values).astype(str)
@@ -641,12 +722,12 @@ class RectangleInversion:
         self.workers = min(thread_count(), 8) if workers is None else max(int(workers), 1)
 
     def _first_noise(self):
-        """Noise for the first search: stations as given, raster samples 5 mm."""
+        """Noise for the first search: stations as given, raster samples `FIRST_NOISE`."""
         ds = self.obs.ds
         track = np.asarray(ds["track"].values).astype(str)
         std = np.asarray(ds["std"].values, dtype=float)
         points = _point_tracks(self.obs)
-        return {name: (std[track == name] if name in points else np.full((track == name).sum(), 0.005))
+        return {name: (std[track == name] if name in points else np.full((track == name).sum(), FIRST_NOISE))
                 for name in dict.fromkeys(track)}
 
     def _noise(self, data, theta, components):
@@ -656,11 +737,15 @@ class RectangleInversion:
         _, mean, _ = data.solve(data.design(params)[:, components])
         model = mean[0] @ g
         residual = np.asarray(self.obs.ds["los"].values, dtype=float) - model
-        columns, _ = ramp_columns(self.obs, self.ramp)
+        columns = _free_columns(self.obs, self.ramp, self.beside)
         if columns.shape[1]:
             wc = data.whiten(columns.T).T
             coefficient = np.linalg.lstsq(wc, data.whiten(residual), rcond=None)[0]
             residual = residual - columns @ coefficient
+        return self._residual_noise(residual)
+
+    def _residual_noise(self, residual):
+        """The noise of each track from what is left of the data."""
         points = _point_tracks(self.obs)
         track = np.asarray(self.obs.ds["track"].values).astype(str)
         noise = {}
@@ -671,8 +756,7 @@ class RectangleInversion:
         std = np.asarray(self.obs.ds["std"].values, dtype=float)
         for name in points:
             rows = track == name
-            inflate = max(1.0, float(np.sqrt(np.mean((residual[rows] / std[rows]) ** 2))))
-            noise[name] = std[rows] * inflate
+            noise[name] = np.sqrt(std[rows] ** 2 + beyond_stated(residual[rows], std[rows]))
         return noise
 
     def fit(self, verbose=False):
@@ -685,8 +769,14 @@ class RectangleInversion:
     def _fit(self, pool, verbose):
         rng = np.random.default_rng(self.seed)
         types = ["shear", "opening", "mixed"] if self.source == "auto" else [self.source]
-        data = _Data(self.obs, self.ramp, self._first_noise(), self.slip_sigma, self.nu, pool=pool, pool_size=self.workers)
+        data = _Data(self.obs, self.ramp, self._first_noise(), self.slip_sigma, self.nu, None, pool, self.workers,
+                     self.beside)
+        if self.hold:
+            return self._fit_held(data, types, pool, rng, verbose)
         hung = None if self.trace is None else _hung(self.box, self.obs, self.trace)
+        if self.start is not None:
+            known = _unphysical(self.start)
+            hung = known if hung is None else np.vstack([hung, known])
         best, draws = {}, {}
         for name in types:
             theta, value, draws[name] = _search(data, self.box, list(SOURCES[name]), rng, hung=hung)
@@ -709,7 +799,8 @@ class RectangleInversion:
                            for theta, _ in best.values()], axis=0)
         points = cell_points(ds, distance)
         if points is not None:
-            data = _Data(self.obs, self.ramp, self._first_noise(), self.slip_sigma, self.nu, points, pool, self.workers)
+            data = _Data(self.obs, self.ramp, self._first_noise(), self.slip_sigma, self.nu, points, pool, self.workers,
+                         self.beside)
             for name, (theta, _) in best.items():
                 best[name] = _polish(data, self.box, theta, list(SOURCES[name]))
 
@@ -726,7 +817,7 @@ class RectangleInversion:
             noise = {name: models.get(name, first[name] if name in stations else None) for name in self.obs.tracks}
             if any(v is None for v in noise.values()):
                 raise ValueError(f"no covariance model for track(s) {[k for k, v in noise.items() if v is None]}")
-        data = _Data(self.obs, self.ramp, noise, self.slip_sigma, self.nu, points, pool, self.workers)
+        data = _Data(self.obs, self.ramp, noise, self.slip_sigma, self.nu, points, pool, self.workers, self.beside)
 
         # again under that noise, from the solutions found
         scores, found = {}, [] if hung is None else [hung]
@@ -749,14 +840,7 @@ class RectangleInversion:
             refined, value = _polish(data, self.box, _distinct(population, 4), components)
             if value[0] > scores[name][0] + WORTHWHILE:
                 scores[name] = (float(value[0]), refined[0])
-        chosen = types[0]
-        if self.source == "auto":
-            chosen = max(("shear", "opening"), key=lambda n: scores[n][0])
-            if scores["mixed"][0] - scores[chosen][0] > MIXED_GAIN:
-                motion = _evaluate(data, scores["mixed"][1][None], list(SOURCES["mixed"]))[1][0]
-                shear, opening = np.hypot(motion[0], motion[1]), abs(motion[2])
-                if min(shear, opening) >= MIXED_SHARE * (shear + opening):
-                    chosen = "mixed"
+        chosen = self._kind(data, types, scores)
         if verbose:
             print("noise: " + _noise_text(noise))
             print("log likelihood at the best rectangle: "
@@ -779,11 +863,295 @@ class RectangleInversion:
         return RectangleFit(self, data, chosen, _canonical(polished), theta, log_evidence, stages, noise,
                             {n: v[0] for n, v in scores.items()}, rng)
 
+    def _kind(self, data, types, scores):
+        """The source type the `scores`, `{type: (log likelihood, rectangle)}`, speak for."""
+        if self.source != "auto":
+            return types[0]
+        chosen = max(("shear", "opening"), key=lambda n: scores[n][0])
+        if scores["mixed"][0] - scores[chosen][0] > max(MIXED_GAIN, MIXED_GAIN_PER_SAMPLE * data.d.size):
+            motion = _evaluate(data, scores["mixed"][1][None], list(SOURCES["mixed"]))[1][0]
+            shear, opening = np.hypot(motion[0], motion[1]), abs(motion[2])
+            if min(shear, opening) >= MIXED_SHARE * (shear + opening):
+                chosen = "mixed"
+        return chosen
+
+    def _fit_held(self, data, types, pool, rng, verbose):
+        """`_fit` among rectangles along the trace alone."""
+        grid = _hung(self.box, self.obs, self.trace, np.arange(15.0, 166.0, 7.5), np.geomspace(2e3, 40e3, 9),
+                     [(0.0, 1.0), (-0.15, 0.7), (0.0, 0.7), (0.15, 0.7)] + [(m, 0.45) for m in (-0.275, 0.0, 0.275)])
+
+        def best(data):
+            out = {}
+            for name in types:
+                value = _evaluate(data, grid, list(SOURCES[name]), chunk=200)[0]
+                out[name] = (float(value.max()), grid[int(np.argmax(value))])
+            return out
+
+        scores = best(data)
+        winner = max(scores, key=lambda n: scores[n][0])
+        noise = self._noise(data, scores[winner][1], list(SOURCES[winner]))
+        data = _Data(self.obs, self.ramp, noise, self.slip_sigma, self.nu, None, pool, self.workers, self.beside)
+        scores = best(data)
+        chosen = self._kind(data, types, scores)
+        if verbose:
+            print("noise: " + _noise_text(noise))
+            print("log likelihood at the best rectangle along the trace: "
+                  + ", ".join(f"{n} {v[0]:.1f}" for n, v in scores.items()) + f" -> {chosen}", flush=True)
+        data.pool = None
+        theta = scores[chosen][1]
+        return RectangleFit(self, data, chosen, _canonical(theta), theta[None], float("nan"), 0, noise,
+                            {n: v[0] for n, v in scores.items()}, rng)
+
 
 def toward(strike):
     """The compass point a fault of this `strike` (degrees) dips toward, when `dip` is below 90: the strike's left."""
     points = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
     return points[int(round(((strike - 90.0) % 360.0) / 22.5)) % 16]
+
+
+# -- several rectangles ----------------------------------------------------------------------------------------------
+def _spread(residual):
+    return float(np.sqrt(np.mean(residual ** 2)))
+
+
+def _move_together(data, box, thetas, components):
+    """The rectangles `thetas` `(k, 7)` moved all at once by least squares, their slips solved for: `(thetas, log
+    likelihood)`."""
+    count = len(thetas)
+    low, high = (np.tile(bound, count) for bound in box.bounds())
+    scale = np.tile([2e3, 2e3, 1e3, 0.2, 0.2, 10.0, 8.0], count)
+    steps = np.tile([20.0, 20.0, 20.0, 2e-3, 2e-3, 0.1, 0.1], count)
+
+    def designs(rows):
+        out = []
+        for own, which in zip(np.split(rows, count, axis=1), components):
+            unique, back = np.unique(own, axis=0, return_inverse=True)         # each step moves one rectangle only
+            out.append(data.design(_physical(box.from_top(unique)))[:, which][np.ravel(back)])
+        return np.concatenate(out, axis=1)
+
+    def residuals(rows):
+        g = designs(rows)
+        _, mean, _ = data.solve(g)
+        return np.concatenate([data.d[None, :] - np.einsum("pk,pkn->pn", mean, g), mean / data.slip_sigma], axis=1)
+
+    def jac(q):
+        step = np.where(q + steps <= high, steps, -steps)
+        r = residuals(np.vstack([q, q + np.diag(step)]))
+        return ((r[1:] - r[0]) / step[:, None]).T
+
+    start = np.clip(box.to_top(thetas).ravel(), low, high)
+    end = least_squares(lambda q: residuals(q[None])[0], start, jac=jac, bounds=(low, high), x_scale=scale,
+                        max_nfev=60).x
+    value = data.solve(designs(np.vstack([start, end])))[0]
+    best = end if value[1] > value[0] else start
+    return np.array([_canonical(box.from_top(q)) for q in np.split(best, count)]), float(value.max())
+
+
+def _settle(data, box, thetas, components):
+    """`_move_together`, and again with each rectangle dipping the other way: least squares cannot take one that is
+    nearly flat through the horizontal."""
+    best, value = _move_together(data, box, thetas, components)
+    for k in range(len(thetas)):
+        turned = best.copy()
+        turned[k, 5] += 180.0
+        trial, new = _move_together(data, box, turned, components)
+        if new > value:
+            best, value = trial, new
+    return best, value
+
+
+def _soften(obs, noise, share):
+    """`noise`, `_first_noise`'s, with `share` of each sample's own signal added to it.
+
+    Each sample then counts by how much of the motion there is explained. With the noise alone the few samples beside
+    a source, which move by metres, decide everything, and a rectangle nearly in the right place scores no better than
+    one in a wrong place."""
+    ds, points, out = obs.ds, _point_tracks(obs), {}
+    track = np.asarray(ds["track"].values).astype(str)
+    for name, sigma in noise.items():
+        rows = track == name
+        signal = np.asarray(ds["los"].values, dtype=float)[rows]
+        if name not in points:                                                  # a map is known up to its level
+            order = np.argsort(signal)
+            pixels = np.cumsum(np.asarray(ds["count"].values, dtype=float)[rows][order])
+            signal = signal - signal[order][np.searchsorted(pixels, 0.5 * pixels[-1])]
+        out[name] = np.hypot(sigma, share * signal)
+    return out
+
+
+def _orthonormal(g):
+    """Orthonormal rows that span the motions `g` `(m, k, n)` of each of `m` sources."""
+    return np.swapaxes(np.linalg.qr(np.swapaxes(g, 1, 2))[0], 1, 2).astype(np.float32)
+
+
+def _best_sets(data, motions, keep):
+    """The `keep` best sets of one rectangle from each of `motions`, `[(m, k, n)]` as `_motions` gives them: their
+    numbers, `(keep, count)`, the best set first.
+
+    What two rectangles explain together follows from the products of their motions with the data and with each other,
+    so that every pair of thousands can be tried. A third is tried beside the best pairs."""
+    numbers, basis = np.arange(len(motions[0]))[:, None], motions[0]
+    for own in motions[1:]:
+        m, k, n = own.shape
+        flat, alone = own.reshape(-1, n).T, own @ data.d
+
+        def extended(i):
+            """The best of `own` beside the 250 sets from `i` on: `(explained, set, number)`."""
+            part = basis[i:i + 250]
+            shared = (part.reshape(-1, n) @ flat).reshape(len(part), -1, m, k)
+            known = part @ data.d
+            left = alone - np.einsum("srmk,sr->smk", shared, known)           # what the set leaves for each to explain
+            size = 1.001 * np.eye(k) - np.einsum("srmk,srml->smkl", shared, shared)
+            explained = np.repeat(np.sum(known ** 2, axis=1)[:, None], m, axis=1)
+            for c in range(k):                                                # one slip component after the other
+                explained += left[..., c] ** 2 / size[..., c, c]
+                for e in range(c + 1, k):
+                    share = size[..., c, e] / size[..., c, c]
+                    left[..., e] -= share * left[..., c]
+                    size[..., e, c + 1:] -= share[..., None] * size[..., c, c + 1:]
+            best = np.argpartition(explained.ravel(), -min(keep, explained.size))[-keep:]
+            return np.column_stack([explained.ravel()[best], i + best // m, best % m])
+
+        parts = range(0, len(basis), 250)
+        if data.pool is None:
+            found = np.concatenate([extended(i) for i in parts])
+        else:
+            with shared_blas(data.pool_size):
+                found = np.concatenate(list(data.pool.map(extended, parts)))
+        found = found[np.argsort(found[:, 0])[::-1][:keep], 1:].astype(int)
+        numbers = np.column_stack([numbers[found[:, 0]], found[:, 1]])
+        basis = _orthonormal(np.concatenate([basis[found[:, 0]], own[found[:, 1]]], axis=1))
+    return numbers
+
+
+def _distinct_sets(thetas, keep):
+    """The numbers of the first `keep` sets of `thetas` `(p, k, 7)` in which a rectangle is somewhere else, or turned,
+    against every one before."""
+    strike, dip = np.radians(thetas[..., 5]), np.radians(thetas[..., 6])
+    pole = np.stack([np.cos(strike) * np.sin(dip), -np.sin(strike) * np.sin(dip), np.cos(dip)], axis=-1)
+    picked = []
+    for i in range(len(thetas)):
+        apart = np.linalg.norm(thetas[picked, :, :2] - thetas[i, :, :2], axis=-1) > 1500.0
+        turned = np.abs(np.sum(pole[picked] * pole[i], axis=-1)) < np.cos(np.radians(25.0))
+        if np.all(np.any(apart | turned, axis=1)):
+            picked.append(i)
+        if len(picked) == keep:
+            break
+    return picked
+
+
+def _find_together(data, softened, prepared, box, known, components, rng):
+    """The best set of rectangles, `(k, 7)`, each with its own slip `components`, for the samples `data`; `softened`
+    are the same samples under one or more of `_soften`'s noises, and `prepared(members)` the same with the size of the
+    motions of `members`, `[(rectangle, components)]`, free.
+
+    Thousands of rectangles are drawn for each source and every pair of them is tried on `softened`. The best sets that
+    differ are moved by least squares, there and then on `data`, and bred with the sets `known`, `(m, k, 7)`. This is
+    done for the rectangles held steep or flat in every combination: a dike and a sill share little of their motion,
+    and the best sets of one combination may all be copies of one mistake. At the end each rectangle is searched for
+    again beside the others, for as long as that helps: two can have settled on one source."""
+    count, groups = len(components), [known]
+
+    def move(member, soft):
+        return _move_together(data, box, _move_together(soft, box, member, components)[0], components)[0]
+
+    for steep, soft in product(product((True, False), repeat=count), softened):
+        if any(components[k] == components[k + 1] and steep[k + 1] > steep[k] for k in range(count - 1)):
+            continue                                                       # the same as another group
+        drawn = [_draws(soft, box.held(own), rng, 4000) for own in steep]
+        motions = [_motions(soft, theta, own) for theta, own in zip(drawn, components)]
+        sets = np.stack([theta[i] for theta, i in zip(drawn, _best_sets(soft, motions, 2000).T)], axis=1)
+        sets = sets[_distinct_sets(sets, 16 // len(softened))]
+        if data.pool is None:
+            groups.append(np.array([move(member, soft) for member in sets]))
+        else:
+            with shared_blas(data.pool_size):
+                groups.append(np.array(list(data.pool.map(move, sets, repeat(soft)))))
+    best = _evolve(data, box, np.concatenate(groups), components, rng, members=160, rounds=80)[0]
+    best, value = _move_together(data, box, best, components)
+    for _ in range(6):
+        before = value
+        for k in range(count):
+            beside = prepared([(best[j], components[j]) for j in range(count) if j != k])
+            trial = best.copy()
+            trial[k] = _search(beside, box, components[k], rng, draws=3000, keep=8, hung=best[k][None])[0][0]
+            trial, new = _move_together(data, box, trial, components)
+            if new > value:
+                best, value = trial, new
+        if value < before + WORTHWHILE:
+            break
+    return best
+
+
+def fit_together(obs, fits, sources, *, particles=1000, verbose=False, **kwargs):
+    """Several rectangles at once, from `fits` (`RectangleFit`s) found one after the other.
+
+    The first one found makes up for those not found yet, and the next is looked for in its errors: where each is, and
+    whether it slips or opens, can come out wrong. So whole sets of rectangles are searched for (`_find_together`), for
+    every combination of slip and opening that `sources` (one for each, as `RectangleInversion`'s `source`) leaves open,
+    and compared under the noise that the best set leaves. Then each rectangle is searched for once more with the size
+    of the others' motion free, which gives its uncertainties: those with the others where they are. The `kwargs` are
+    `RectangleInversion`'s. Returns the new fits, each with the scores of all the combinations in `together`."""
+    say = (lambda *a: print(*a, flush=True)) if verbose else (lambda *a: None)
+    problem = RectangleInversion(obs, particles=0, **kwargs)
+    observed, box, count = np.asarray(obs.ds["los"].values, dtype=float), problem.box, len(fits)
+    rng, first = np.random.default_rng(problem.seed), problem._first_noise()
+
+    def prepared(noise, params):
+        near = np.min([rectangle_distance(obs.ds["x"].values, obs.ds["y"].values, row, obs_elevation(obs))
+                       for row in params], axis=0)
+        return _Data(obs, problem.ramp, noise, problem.slip_sigma, problem.nu, cell_points(obs.ds, near))
+
+    def columns(params, kinds, skip=None):
+        """The motion of each rectangle but `skip` per metre, `(n, m)`."""
+        data = prepared(first, params)
+        return np.vstack([data.predict(row[None])[0, list(SOURCES[kind])]
+                          for k, (row, kind) in enumerate(zip(params, kinds)) if k != skip]).T
+
+    def left(params, kinds):
+        g = np.column_stack([_free_columns(obs, problem.ramp), columns(params, kinds)])
+        return observed - g @ np.linalg.lstsq(g, observed, rcond=None)[0]
+
+    known = np.array([fit._theta_best for fit in fits])
+    say(f"{count} buried sources, found one after the other: "
+        f"{1e3 * _spread(left(_physical(known), [fit.source for fit in fits])):.1f} mm left")
+    if all(source == "auto" for source in sources):                    # the order of the names means nothing
+        choices = combinations_with_replacement(("shear", "opening"), count)
+        known = known[np.array(list(permutations(range(count))))]
+    else:
+        choices = product(*(("shear", "opening") if source == "auto" else (source,) for source in sources))
+        known = known[None]
+    found = {}
+    with ThreadPoolExecutor(problem.workers) as pool:
+        plain, *softened = (_Data(obs, problem.ramp, noise, problem.slip_sigma, problem.nu, None, pool, problem.workers)
+                            for noise in (first, *(_soften(obs, first, share) for share in SOFT_SHARES)))
+
+        def beside(members):
+            """The data with the size of the motions of `members` free."""
+            free = np.vstack([plain.predict(_physical(theta)[None])[0, own] for theta, own in members]).T
+            return _Data(obs, problem.ramp, first, problem.slip_sigma, problem.nu, None, pool, problem.workers, free)
+
+        for kinds in choices:
+            components = [list(SOURCES[kind]) for kind in kinds]
+            thetas = _find_together(plain, softened, beside, box, known, components, rng)
+            thetas, _ = _settle(prepared(first, _physical(thetas)), box, thetas, components)
+            found[kinds] = _physical(thetas)
+            say(f"  {' and '.join(kinds)}: {1e3 * _spread(left(found[kinds], kinds)):.1f} mm left")
+    best = min(found, key=lambda kinds: _spread(left(found[kinds], kinds)))
+    noise, scores = problem._residual_noise(left(found[best], best)), {}
+    for kinds, params in found.items():
+        thetas, scores[kinds] = _settle(prepared(noise, params), box, _unphysical(params),
+                                        [list(SOURCES[kind]) for kind in kinds])
+        found[kinds] = _physical(thetas)
+    kinds = max(scores, key=scores.get)
+    params = found[kinds]
+    say("log likelihood of all together: " + ", ".join(f"{' and '.join(k)} {v:.1f}" for k, v in scores.items())
+        + f" -> {' and '.join(kinds)}, {1e3 * _spread(left(params, kinds)):.1f} mm left")
+    new = [RectangleInversion(obs, source=sources[k], beside=columns(params, kinds, skip=k), start=params,
+                              particles=particles, **kwargs).fit(verbose=verbose) for k in range(count)]
+    for fit in new:
+        fit.together = scores
+    return new
 
 
 def _noise_text(noise):
@@ -813,9 +1181,12 @@ class RectangleFit:
         noise: The noise per track: a `CovarianceModel`, or each station's standard deviation.
         variance_reduction: Percent, of the best rectangle with its ramps.
         frame: The local frame.
+        together: Of a rectangle searched for together with others (`fit_together`), the log likelihood of the best set
+            for each combination of slip and opening, else `None`.
     """
 
     def __init__(self, problem, data, source, best, theta, log_evidence, stages, noise, scores, rng):
+        self.together = None
         self.source, self.log_evidence, self.stages = source, log_evidence, stages
         self.noise, self.scores = noise, scores
         self.sampled = problem.particles > 0                            # else `samples` is the search's best only
@@ -836,10 +1207,12 @@ class RectangleFit:
         model = m_best[0] @ g
         d = np.asarray(problem.obs.ds["los"].values, dtype=float)
         columns, _ = ramp_columns(problem.obs, problem.ramp)
+        free = _free_columns(problem.obs, problem.ramp, problem.beside)
         residual = d - model
         ramp_only = d
+        if free.shape[1]:
+            residual = residual - free @ np.linalg.lstsq(free, residual, rcond=None)[0]
         if columns.shape[1]:
-            residual = residual - columns @ np.linalg.lstsq(columns, residual, rcond=None)[0]
             ramp_only = d - columns @ np.linalg.lstsq(columns, d, rcond=None)[0]
         self.variance_reduction = 100.0 * (1.0 - np.sum(residual ** 2) / np.sum(ramp_only ** 2))
 

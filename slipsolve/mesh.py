@@ -286,7 +286,40 @@ class FaultMesh:
         return mesh
 
     @classmethod
-    def curved(cls, trace, frame=None, *, segments=None, dips=None, uniform_dip=None,
+    def curved(cls, trace, frame=None, **kwargs):
+        """`_curved`; where the trace bends more tightly than the fault reaches sideways, and the fault would fold over
+        itself, it is hung from a smoother version of the trace: the least smoothing of 1 to 32 km that unfolds it."""
+        try:
+            return cls._curved(trace, frame, **kwargs)
+        except ValueError as err:
+            if "wound" not in str(err) or frame is None:
+                raise
+            first = err
+        import warnings
+
+        from scipy.ndimage import gaussian_filter1d
+
+        from .trace import FaultTrace
+        spacing = 250.0
+        xy = np.column_stack(trace.resample(spacing, frame).to_local(frame))
+        for width in (1e3, 2e3, 4e3, 8e3, 16e3, 32e3):
+            pad = min(int(3 * width / spacing), len(xy) - 1)
+            wide = np.pad(xy, ((pad, pad), (0, 0)), mode="reflect", reflect_type="odd")
+            smooth = gaussian_filter1d(wide, width / spacing, axis=0)[pad:pad + len(xy)]
+            lon, lat = frame.to_lonlat(smooth[:, 0], smooth[:, 1])
+            try:
+                mesh = cls._curved(FaultTrace(lon, lat, name=trace.name), frame, **kwargs)
+            except ValueError as err:
+                if "wound" not in str(err):
+                    raise
+                continue
+            warnings.warn("the fault folded under the trace's bends: hung from the trace smoothed over "
+                          f"{width / 1e3:g} km", RuntimeWarning, stacklevel=2)
+            return mesh
+        raise first
+
+    @classmethod
+    def _curved(cls, trace, frame=None, *, segments=None, dips=None, uniform_dip=None,
                surface=None, bottom_trace=None, bottom_depth=None,
                max_depth=20e3, edge_length=3e3, top_depth=0.0,
                down_dip_levels=None, bias_w=1.0, bias_l=1.0, smoothness=None,

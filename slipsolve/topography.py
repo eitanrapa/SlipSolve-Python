@@ -395,6 +395,62 @@ def _resample(line, spacing):
     return np.vstack(out)
 
 
+def _thinned(line, spacing):
+    """The polyline `line` as a mesh of triangles `spacing` across can follow it: within a twentieth of that where its
+    bends allow, with its points half to one `spacing` apart. All the points of a finely digitised trace would make
+    needles of the triangles along it, on which the free surface cannot be solved for."""
+    kept, parts = [0, len(line) - 1], [(0, len(line) - 1)]
+    while parts:                                                                          # Douglas & Peucker (1973)
+        a, b = parts.pop()
+        if b - a > 1:
+            away = _segment_distance(line[a + 1:b], line[[a, b]])[0]
+            middle = a + 1 + int(np.argmax(away))
+            if away.max() > 0.05 * spacing:
+                kept.append(middle)
+                parts += [(a, middle), (middle, b)]
+    line = line[np.sort(kept)]
+    while len(line) > 2:
+        legs = np.linalg.norm(np.diff(line, axis=0), axis=1)
+        k = int(np.argmin(legs))
+        if legs[k] >= 0.5 * spacing:
+            break
+        # of the two ends of the shortest leg, the one the line needs less goes
+        inner = [j for j in (k, k + 1) if 0 < j < len(line) - 1]
+        away = [_segment_distance(line[[j]], line[[j - 1, j + 1]])[0][0] for j in inner]
+        line = np.delete(line, inner[int(np.argmin(away))], axis=0)
+    return _resample(line, spacing)
+
+
+def _crossed(line, other):
+    """The polyline `line` with a point of its own wherever it crosses the polyline `other`."""
+    a, ab, c, cd = line[:-1], np.diff(line, axis=0), other[:-1], np.diff(other, axis=0)
+    det = ab[:, None, 0] * cd[None, :, 1] - ab[:, None, 1] * cd[None, :, 0]
+    ac = c[None] - a[:, None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = (ac[..., 0] * cd[None, :, 1] - ac[..., 1] * cd[None, :, 0]) / det
+        t = (ac[..., 0] * ab[:, None, 1] - ac[..., 1] * ab[:, None, 0]) / det
+    leg, at = np.nonzero((s > 0.0) & (s < 1.0) & (t >= 0.0) & (t <= 1.0))
+    s = s[leg, at]
+    order = np.lexsort((s, leg))
+    return np.insert(line, leg[order] + 1, (a[leg] + s[:, None] * ab[leg])[order], axis=0)
+
+
+def _joined(lines, spacing):
+    """The polylines `lines` as edges of one mesh of triangles `spacing` across: where one crosses another before it,
+    or comes within half a `spacing` of it, it goes through a point of that. Two lines closer than that would leave
+    no room for the triangles between them."""
+    out = []
+    for line in lines:
+        moved = line
+        for other in out:
+            moved = _crossed(moved, other)
+            near = _segment_distance(moved, other)[0] < 0.5 * spacing
+            moved[near] = other[cKDTree(other).query(moved[near])[1]]
+            moved = moved[np.concatenate([[True], np.any(np.diff(moved, axis=0) != 0.0, axis=1)])]
+        out.append(_resample(moved if len(moved) > 1 else line, spacing))
+    return out
+
+
 def _surface_mesh(footprint, size, core, growth, half, traces=()):
     """A triangulation of the square of half side `half` about the footprint, `(points, triangles)`.
 
@@ -442,7 +498,8 @@ class TopographyTDE(HalfSpaceTDE):
         dem: The ground: a `Topography`, or anything one is made from (a grid file, a function).
         frame: The `LocalFrame` of the mesh and the observations.
         trace: The `FaultTrace` along which the source breaks the surface, or a list of them for several
-            faults. A fault then follows the ground there, and the surface mesh has its edges on the trace.
+            faults. A fault then follows the ground there, and the surface mesh has its edges on the trace,
+            in as much detail as its triangles can follow.
             Leave it None for buried sources.
         footprint: `(n, 2)` local x, y of the source's outline in map view; needed without a trace.
         depth: Depth of the source's bottom below the datum, m. Sets the mesh's size and reach.
@@ -480,9 +537,10 @@ class TopographyTDE(HalfSpaceTDE):
         depth = float(depth)
         if not depth > 0:
             raise ValueError("depth is the bottom of the source, positive down, m")
-        traces = [] if trace is None else list(getattr(trace, "traces", [trace]))
-        self.lines = [np.column_stack(t.to_local(frame)) for t in traces]
-        if len(self.lines) > 1 and members is None:
+        traces = [] if trace is None else list(getattr(trace, "traces", trace if isinstance(trace, (list, tuple))
+                                                       else [trace]))
+        self.lines = given = [np.column_stack(t.to_local(frame)) for t in traces]
+        if len(given) > 1 and members is None:
             raise ValueError("with several traces, say which fault follows which: members=")
         self.owner_points = self.owner_index = None
         if members is not None:
@@ -509,6 +567,7 @@ class TopographyTDE(HalfSpaceTDE):
         self.centre = 0.5 * (outline.max(axis=0) + outline.min(axis=0))
         size, core = float(element_size), 0.25 * depth if core is None else float(core)
         while True:
+            self.lines = _joined([_thinned(line, size) for line in given], size)
             points, triangles = _surface_mesh(outline, size, core, float(growth), self.half, self.lines)
             if len(triangles) <= max_elements:
                 break
@@ -557,7 +616,7 @@ class TopographyTDE(HalfSpaceTDE):
         x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
         return self._ground((x - self.centre[0]) / self.element_size, (y - self.centre[1]) / self.element_size)
 
-    def drape(self, vertices):
+    def drape(self, vertices, owner=None):
         """Source points `(..., 3)` in model coordinates, moved to where they are under the real ground.
 
         With a `trace` the top follows the ground along it; a planar fault stays planar, with its dip, through
@@ -568,7 +627,7 @@ class TopographyTDE(HalfSpaceTDE):
         p = vertices.reshape(-1, 3)
         out = p.copy()
         depth = -p[:, 2]
-        owner = self._owners(vertices)
+        owner = self._owners(vertices) if owner is None else owner
         for k, line in enumerate(self.lines):
             at = np.flatnonzero(owner == k)
             _, foot, normal, along = _segment_distance(p[at, :2], line)
@@ -643,18 +702,14 @@ class TopographyTDE(HalfSpaceTDE):
             weights = _subdivision(int(cut))                                          # (cut**2, 3, 3)
             index = first[at][:, None] + np.arange(cut**2)
             pieces[index] = np.einsum("pvk,ekj->epvj", weights, vertices[at])
-        if self.lines:
-            top = pieces[:, :, 2] > -1.0
+        owner = np.repeat(self._owners(vertices)[::3], cuts**2)              # a piece belongs to its triangle's fault
+        for k, line in enumerate(self.lines):
+            top = (pieces[:, :, 2] > -1.0) & (owner == k)[:, None]
             on = pieces[top]
-            best = np.full(len(on), np.inf)
-            foot = on[:, :2].copy()
-            for line in self.lines:
-                distance, nearest, _, _ = _segment_distance(on[:, :2], line)
-                closer = distance < best
-                best[closer], foot[closer] = distance[closer], nearest[closer]
-            on[:, :2] = np.where((best < self.element_size)[:, None], foot, on[:, :2])
+            distance, foot, _, _ = _segment_distance(on[:, :2], line)
+            on[:, :2] = np.where((distance < self.element_size)[:, None], foot, on[:, :2])
             pieces[top] = on
-        return pieces, self.drape(pieces), first
+        return pieces, self.drape(pieces, np.repeat(owner, 3)), first
 
     # -- the surfaces --------------------------------------------------------------------------------------------------
     def _solve_surfaces(self):

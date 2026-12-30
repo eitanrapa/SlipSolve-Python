@@ -18,7 +18,7 @@ different meshes compare at a matched effective rank, not at one weight.
 formed once and a sweep over smoothing weights pays one small factorization per
 weight. Normal equations square the condition number, so an answer that cannot
 be trusted is refused (see `METHODS`), and the stacked system is solved instead:
-as a dense matrix, to within a micron of the minimiser (`"lsq_linear_dense"`), on
+as a dense matrix, also exactly (`"lsq_linear_dense"`), on
 problems up to `EXACT_FALLBACK_MAX_PARAMS` parameters, and above that by
 `scipy.optimize.lsq_linear` with `lsq_solver="lsmr"` on a
 `scipy.sparse.linalg.LinearOperator` (`"lsq_linear"`). That operator applies
@@ -41,7 +41,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.linalg import cho_factor, cho_solve, lapack, solve_triangular
+from scipy.linalg import cho_factor, cho_solve, lapack, qr, solve_triangular
 from scipy.optimize import lsq_linear
 from scipy.sparse.linalg import LinearOperator
 from scipy.spatial import cKDTree
@@ -183,6 +183,9 @@ NOISE_WEIGHT = 10.0
 #: Cross-validation scores this fraction of the best above it are not told apart from it; the smoothest is taken.
 CV_TOLERANCE = 0.1
 
+#: `cross_validated_smoothing` tries no weaker smoothing once the score has been this many times the best twice running.
+CV_STOP = 1.5
+
 
 def noise_weighted(inversion):
     """Whether the data rows are in units of their noise: a covariance model, or weights of one over metres."""
@@ -222,7 +225,7 @@ def cross_validated_smoothing(inversion, **solve_kwargs):
         with warnings.catch_warnings():
             # advice on choosing the folds, which a caller of `solve` does not do
             warnings.filterwarnings("ignore", message="block width", category=RuntimeWarning)
-            curve = blocked_cv_curve(inversion, values, rank=False, **solve_kwargs)
+            curve = blocked_cv_curve(inversion, values, rank=False, stop_above=CV_STOP, **solve_kwargs)
         name = "cv_rms_profiled" if "cv_rms_profiled" in curve else "cv_rms"
         error = np.where(curve["converged"].values, curve[name].values, np.inf)
         return values, error
@@ -467,11 +470,13 @@ def _assemble(engine, mesh, basis, points, **kwargs):
 
 
 def _projected_newton(N, g, lo, hi, fixed, x, max_iter):
-    """`(at_lo, at_hi, steps)`: the active set of the box QP, by Newton steps projected onto the box (Bertsekas 1982).
+    """`(at_lo, at_hi, x, steps, settled)`: the active set of the box QP, by Newton steps projected onto the box
+    (Bertsekas 1982).
 
     Slower per set than primal-dual active set and duller near an easy answer, but the
     objective falls at every step, so it cannot cycle, and a step can move many variables onto
     their bounds at once. From `x`, clipped into the box. The caller solves on the final set.
+    Under weak smoothing its steps can shrink before the set is right: `settled` is then false.
     """
     def objective(v):
         return 0.5 * v @ (N @ v) - g @ v
@@ -496,7 +501,7 @@ def _projected_newton(N, g, lo, hi, fixed, x, max_iter):
         at_hi = (x >= hi) & (mu < 0.0) & ~fixed
         key = (at_lo.tobytes(), at_hi.tobytes())
         if key == exact_sets:
-            return at_lo, at_hi, step
+            return at_lo, at_hi, x, step, True
         free = ~(at_lo | at_hi)
         direction = np.zeros(g.size)
         if free.any():
@@ -511,7 +516,52 @@ def _projected_newton(N, g, lo, hi, fixed, x, max_iter):
         unclipped = float(np.abs(trial - (x + direction)).max(initial=0.0)) <= _SNAP_TO_BOUND
         exact_sets = key if alpha == 1.0 and unclipped else None
         x, value = trial, new
-    raise RuntimeError(f"the active set did not settle in {int(max_iter)} projected Newton steps")
+    return at_lo, at_hi, x, int(max_iter), False
+
+
+def _one_at_a_time(N, g, lo, hi, fixed, x, max_iter):
+    """`(at_lo, at_hi, steps)`: the active set of the box QP by bounded-variable least squares (Stark and Parker 1995).
+
+    From `x` toward the solution on the free variables, as far as the first bound in the way, which takes its
+    variable. Once all are inside, the held variable that gains most by leaving its bound leaves it. The objective
+    falls from set to set, so none comes back and the last is the minimiser's, however weak the smoothing. A step
+    moves one variable, so this comes after the ways that move many.
+    """
+    x = np.clip(x, lo, hi)
+    at_lo, at_hi = fixed | (x <= lo), (x >= hi) & ~fixed
+    unit = 1.0 / np.sqrt(np.diag(N))                                    # variables in unlike units: one scale for all
+    least = _LEAST_GAIN * float(np.abs(g * unit).max(initial=0.0))
+    barred = np.zeros(g.size, dtype=bool)                               # freed, and back on its bound at once: rounding
+    freed = -1
+    for step in range(1, int(max_iter) + 1):
+        held = at_lo | at_hi
+        free = np.flatnonzero(~held)
+        if free.size:
+            block = cho_factor(N[np.ix_(free, free)], lower=True)
+            toward = cho_solve(block, g[free] - N[np.ix_(free, held)] @ x[held]) - x[free]
+            low, high = x[free] + toward < lo[free], x[free] + toward > hi[free]
+            if low.any() or high.any():
+                room = np.full(free.size, np.inf)
+                room[low] = (lo[free][low] - x[free][low]) / toward[low]
+                room[high] = (hi[free][high] - x[free][high]) / toward[high]
+                first = int(np.argmin(room))
+                share, k = max(float(room[first]), 0.0), free[first]
+                x[free] = np.clip(x[free] + share * toward, lo[free], hi[free])
+                x[k] = lo[k] if low[first] else hi[k]
+                (at_lo if low[first] else at_hi)[k] = True
+                if share > 0.0:
+                    barred[:] = False
+                elif k == freed:
+                    barred[k] = True
+                continue
+            x[free] += toward
+        gain = np.where(at_lo, g - N @ x, np.where(at_hi, N @ x - g, 0.0)) * unit
+        gain[fixed | barred] = 0.0
+        freed = int(np.argmax(gain))
+        if gain[freed] <= least:
+            return at_lo, at_hi, step
+        at_lo[freed] = at_hi[freed] = False
+    raise RuntimeError(f"the active set did not settle in {int(max_iter)} steps of one variable")
 
 
 def box_qp(N, g, lo, hi, x0=None, max_iter=100):
@@ -533,16 +583,17 @@ def box_qp(N, g, lo, hi, x0=None, max_iter=100):
 
     Primal-dual active set can cycle when `N` is not an M-matrix, and on a kernel with
     most variables on a bound it does. If the set comes back to a guess already tried, or has not
-    settled in `max_iter` steps, the set is found by `_projected_newton` instead, and
-    `escaped` says so. The answer depends only on the final set, so the fallback
-    changes nothing for a solve that settles on its own.
+    settled in `max_iter` steps, the set is found by `_projected_newton` instead, and if that does
+    not settle soon, by `_one_at_a_time` from where it stopped; `escaped` says so. The answer
+    depends only on the final set, so this changes nothing for a solve that settles on its own.
 
     Returns a namespace: `x`; `nit`, the steps taken; `at_lo`/`at_hi`, the
     final active set; `kkt`, the largest gradient left on a free variable
     relative to `max|g|`; `rcond`, LAPACK's 1-norm estimate of the
-    reciprocal condition number of the free block (1 when nothing is free); and `escaped`.
+    reciprocal condition number of the free block, each variable scaled to a unit diagonal, which alone
+    sets Cholesky's error (1 when nothing is free); and `escaped`.
 
-    Raises `RuntimeError` if neither settles, and `numpy.linalg.LinAlgError` if
+    Raises `RuntimeError` if none settles, and `numpy.linalg.LinAlgError` if
     a free block is not positive definite.
     """
     g = np.asarray(g, dtype=float)
@@ -592,13 +643,18 @@ def box_qp(N, g, lo, hi, x0=None, max_iter=100):
             warm = np.clip(np.asarray(x0, dtype=float), lo, hi)
             if 0.5 * warm @ (N @ warm) - g @ warm < 0.5 * start @ (N @ start) - g @ start:
                 start = warm
-        at_lo, at_hi, more = _projected_newton(N, g, lo, hi, fixed, start, limit)
+        at_lo, at_hi, last, more, settled = _projected_newton(N, g, lo, hi, fixed, start, min(limit, _NEWTON_STEPS))
         step += more
+        if not settled:
+            at_lo, at_hi, more = _one_at_a_time(N, g, lo, hi, fixed, last, max(limit, 20 * g.size))
+            step += more
         x, free, block, factor, mu = solved(at_lo, at_hi)
 
     rcond = 1.0
     if factor is not None:
-        rcond, info = lapack.dpocon(factor[0], float(np.abs(block).sum(axis=0).max()), uplo="L")
+        size = np.sqrt(np.diag(block))                                  # metres of slip beside a ramp's columns
+        rcond, info = lapack.dpocon(factor[0] / size[:, None],
+                                    float((np.abs(block) / np.outer(size, size)).sum(axis=0).max()), uplo="L")
         rcond = float(rcond) if info == 0 else 0.0
     scale = max(float(np.abs(g).max(initial=0.0)), np.finfo(float).tiny)
     kkt = float(np.abs(mu[free]).max(initial=0.0)) / scale
@@ -610,6 +666,10 @@ def box_qp(N, g, lo, hi, x0=None, max_iter=100):
 _SNAP_TO_BOUND = 1e-12
 _ARMIJO = 1e-4
 _SMALLEST_STEP = 1e-10
+#: The steps `_projected_newton` is given: past these its steps have shrunk, and `_one_at_a_time` is faster.
+_NEWTON_STEPS = 50
+#: `_one_at_a_time`: a variable stays on its bound unless leaving gains more than this share of the largest gradient.
+_LEAST_GAIN = 1e-12
 
 #: Limits this close together fix a variable: `box_qp` holds it, and the scipy
 #: solvers, which refuse equal limits and crawl on nearly equal ones, never see it
@@ -695,23 +755,24 @@ DEFAULT_LSMR_TOL = "auto"
 #: * `"lsq_linear"`: scipy's trust-region solve of the stacked system, through
 #:   `lsmr` on the operator. The fallback on large problems; it can stop short of
 #:   the minimiser, by more as the smoothing weakens.
-#: * `"lsq_linear_dense"`: the stacked system as a dense matrix, `lsq_linear`
-#:   with exact inner solves (`lsq_solver="exact"`) to `EXACT_FALLBACK_TOL`,
-#:   which ends within a micron of the minimiser (a trust region nears a bound
-#:   asymptotically) where `lsmr`'s inexact steps stop short. Its cost grows as
-#:   rows x parameters**2 per iteration, so it is for small problems.
+#: * `"lsq_linear_dense"`: the stacked system as a dense matrix, by scipy's
+#:   bounded-variable least squares (`method="bvls"`) on its triangular factor,
+#:   every column at unit length.
+#:   An active set too, so it ends at the minimiser, and without the normal
+#:   equations, so it stands far weaker smoothing. Its steps move one variable
+#:   at a time and cost parameters**3 each, so it is for small problems.
 #:
 #: Normal equations square the condition number, so an active-set answer is
 #: refused, with a warning, if its free block is worse conditioned than
 #: `ACTIVE_SET_MAX_COND`, if its KKT residual exceeds
 #: `ACTIVE_SET_MAX_KKT`, if a free block is not positive definite, or if
-#: `box_qp` does not settle even by projected Newton steps, after its active set
-#: cycles or runs out. The fallback is `"lsq_linear_dense"` on
+#: `box_qp` does not settle in any of its three ways. The fallback is `"lsq_linear_dense"` on
 #: problems up to `EXACT_FALLBACK_MAX_PARAMS` parameters and
 #: `"lsq_linear"` above.
 METHODS = ("active_set", "lsq_linear_dense", "lsq_linear")
 
-#: Largest 1-norm condition number an active-set solve's free block may have.
+#: Largest 1-norm condition number an active-set solve's free block may have, each
+#: parameter scaled to a unit diagonal: slip and ramps are in units of their own.
 #: The answer's relative error is bounded by about this times machine epsilon.
 ACTIVE_SET_MAX_COND = 1e12
 
@@ -723,11 +784,10 @@ DEFAULT_OPENING = (-10.0, 10.0)
 ACTIVE_SET_MAX_KKT = 1e-8
 
 #: Most parameters for which a refused active-set answer falls back to
-#: `"lsq_linear_dense"` rather than `"lsq_linear"`. Primal-dual active set has no
-#: convergence guarantee when the normal matrix is not an M-matrix, and weak
-#: smoothing makes it wander. On such a problem `lsq_linear` can stop well above
+#: `"lsq_linear_dense"` rather than `"lsq_linear"`. On a problem too badly
+#: conditioned for its normal equations `lsq_linear` can stop well above
 #: the minimum, at a place that differs between machines, where the dense solve
-#: reaches it. The dense solve grows as rows x parameters**2 an iteration, so
+#: reaches it. A step of the dense solve grows as parameters**3, so
 #: larger problems keep `lsq_linear`, which at moderate smoothing stops only
 #: negligibly short.
 EXACT_FALLBACK_MAX_PARAMS = 1000
@@ -1251,11 +1311,14 @@ class SlipInversion:
         ))
 
     def _solve_lsq_dense(self, smooth, boundary, lo, hi, max_iter, verbose):
-        """`method="lsq_linear_dense"`: the stacked system as a dense matrix, solved to within a micron of the minimiser.
+        """`method="lsq_linear_dense"`: the stacked system as a dense matrix, solved exactly.
 
-        `lsq_linear`'s trust region with exact inner solves (`lsq_solver="exact"`),
-        at `EXACT_FALLBACK_TOL`; it works on the stacked system, whose condition
-        number is the square root of the normal equations'.
+        `lsq_linear`'s bounded-variable least squares on `R` of the stacked system's
+        `QR`, whose condition number is the square root of the normal equations' and
+        whose size does not depend on the number of rows. The columns are scaled to
+        unit length first: which variable leaves its bound next is decided by the largest
+        gradient, and between columns of unlike units that can stall above the minimum.
+        (A trust region with exact inner solves runs out of steps far above it.)
         """
         design = np.hstack([self.g, self.ramp]) if self.n_ramp else self.g
         rhs = np.concatenate([
@@ -1266,9 +1329,15 @@ class SlipInversion:
         weighted, smooth, boundary, rhs, lo, hi, expand = _free_system(self.whiten(design), smooth, boundary,
                                                                        rhs, lo, hi)
         stacked = np.vstack([weighted, smooth.toarray(), boundary.toarray()])
-        return expand(lsq_linear(stacked, rhs, bounds=(lo, hi), method="trf", lsq_solver="exact",
-                                 tol=EXACT_FALLBACK_TOL, max_iter=max(int(max_iter), 50 * stacked.shape[1]),
-                                 verbose=verbose))
+        length = np.linalg.norm(stacked, axis=0)
+        length[length == 0.0] = 1.0
+        q, r = qr(stacked / length, mode="economic")
+        inside = q.T @ rhs
+        result = lsq_linear(r, inside, bounds=(lo * length, hi * length), method="bvls", tol=EXACT_FALLBACK_TOL,
+                            max_iter=max(int(max_iter), 50 * r.shape[1]), verbose=verbose)
+        result.x = np.where(result.active_mask < 0, lo, np.where(result.active_mask > 0, hi, result.x / length))
+        result.cost += 0.5 * max(float(rhs @ rhs - inside @ inside), 0.0)            # what no slip can reach
+        return expand(result)
 
     def _data_block(self):
         """`(WA)'(WA)` and `(WA)'(Wd)`, the half of the normal equations the data set.

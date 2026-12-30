@@ -125,6 +125,16 @@ def test_laplace_beltrami_annihilates_a_constant_field(mesh):
     assert np.abs(operator @ constant).max() < 1e-9
 
 
+def test_the_mesh_keeps_its_laplacian(mesh):
+    first = laplace_beltrami(mesh, 1.0, 3.0)
+    first.data[:] = 0.0                                         # what you get is yours to change
+    again, plain = laplace_beltrami(mesh, 1.0, 3.0), laplace_beltrami(mesh)
+    n = mesh.n_nodes
+    np.testing.assert_allclose(again[:n, :n].toarray(), plain[:n, :n].toarray())
+    np.testing.assert_allclose(again[n:, n:].toarray(), 3.0 * plain[n:, n:].toarray())
+    assert not np.allclose(laplace_beltrami(mesh, form="dirichlet").toarray(), plain.toarray())
+
+
 def test_laplace_beltrami_penalises_roughness(mesh):
     operator = laplace_beltrami(mesh)
     rng = np.random.default_rng(0)

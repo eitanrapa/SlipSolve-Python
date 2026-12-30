@@ -2,8 +2,9 @@
 
 A surface given as points is where you put it: it is only meshed, finely where the data resolve detail and coarsely
 where they do not, and the slip or opening on it solved for linearly. A fault given by its trace, and one that is
-looked for in the data, gets its dip and curvature from `slipsolve.geometry.GeometryInversion`, as a single one does,
-fitted to the data less what the other faults predict. At the end all are solved together.
+looked for in the data, gets its dip and curvature from `slipsolve.geometry.GeometryInversion`, as a single one does.
+The slip on the other faults stays free meanwhile: taking a fixed prediction of theirs from the data would leave their
+errors to be explained by this fault's shape. At the end all are solved together.
 
 ::
 
@@ -12,23 +13,27 @@ fitted to the data less what the other faults predict. At the end all are solved
     result = invert(grids, n_sources=2)                         # two sources, found in the data
 """
 
+import copy
 import warnings
+from itertools import product
 
 import numpy as np
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator, RegularGridInterpolator
-from scipy.linalg import eigh
+from scipy.linalg import block_diag, eigh
 from scipy.spatial import cKDTree
 
-from .auto import _distributed, _lengthened, _rms, _sample, _scene, _sense, _under_ground, is_discontinuity
+from .auto import (WORSE, _distributed, _lengthened, _rms, _said_of_seams, _sample, _scene, _sense, _under_ground,
+                   is_discontinuity)
 from ._tde import _element_basis_many
 from .covariance import residual_noise
-from .discontinuity import find_trace, refine_trace
+from .discontinuity import _motion, find_trace, find_traces, joins_faults, refine_trace, same_fault
 from .evidence import GeometryEvidence, smoothing_precision
-from .geometry import GAIN_PER_SAMPLE, REQUIRED_GAIN
+from .geometry import FAMILIES, GAIN_PER_SAMPLE, REQUIRED_GAIN
 from .greens import HalfSpaceTDE
-from .inversion import DEFAULT_SHEAR_MODULUS, SlipInversion, regularization_blocks, shear_rows
+from .inversion import (DEFAULT_SHEAR_MODULUS, SlipInversion, _far_enough, _surface_segments, regularization_blocks,
+                        shear_rows)
 from .mesh import FaultMesh
-from .rectangle import RectangleInversion, default_ramp
+from .rectangle import RectangleInversion, default_ramp, fit_together
 from .regularize import laplace_beltrami, ramp_columns
 from .sampling import Observations, _to_frame, stack_epsg
 from .supplied import fit_surface, resolved_sizes
@@ -41,9 +46,9 @@ __all__ = ["Fault", "JointResult"]
 MAX_ELEMENTS = 1500
 #: Elements of all the surfaces in the reference mesh, from which noise, smoothing and resolution are taken.
 REFERENCE_ELEMENTS = 450
-#: How much better (in log evidence) slip and opening together must be than one of them alone to be kept, and the
-#: least share of the motion the smaller of the two must then make: a surface a little off its place shows up as a
-#: little of the other kind.
+#: How much better (in log evidence) slip and opening together must be than one of them alone to be kept, or
+#: `GAIN_PER_SAMPLE` for each sample if that is more, and the least share of the motion the smaller of the two must then
+#: make: a surface a little off its place shows up as a little of the other kind.
 MIXED_GAIN = 5.0
 MIXED_SHARE = 0.2
 #: How much better (in log evidence) a supplied surface's edge left free must be than held at zero to be left free.
@@ -52,6 +57,14 @@ EDGE_GAIN = 3.0
 #: fall short of the best and still be as good.
 DEEPEST = 2.5
 SAME_EVIDENCE = 3.0
+#: A step found in what the other faults leave is another fault if it is this share of the largest motion left.
+STEP_SHARE = 0.3
+#: ... and, for you to be told of it when you asked for one fault only, this share of the largest motion in the data.
+HINT_SHARE = 0.1
+#: A line drawn through the whole scene is taken for the trace if it has so many times the motion of a followed one.
+WHOLE_MOTION = 1.1
+#: The uniform dips each of several traced faults is tried at before any is fitted, degrees.
+FIRST_DIPS = tuple(range(30, 151, 15))
 #: The edges a fault found or traced is held at zero on (its top only where it is buried).
 EDGES = ("top", "bottom", "left", "right")
 #: Triangle legs as a share of the resolved length, and how fast they may grow with distance.
@@ -72,10 +85,13 @@ class _Source:
         self.seen = trace               # as far as the data show it
         self.trace_fit = trace_fit
         self.given = None               # the trace as given, where it was moved and the two are still to be compared
+        self.drawn = how == "step"      # whether the trace comes from the data, and so may be a little off
         self.beyond = 0.0
         self.rectangle = self.geometry = self.mesh = None
+        self.dip = None                 # a first dip found with the other faults' slip free
         self.sense = (0, 0, 0)
         self.background = self.fitted_to = None
+        self.stayed = False             # whether a new shape was tried and not taken
         # a surface you give is the fault itself: whether slip reaches its edges is for the data to say
         self.edges = () if how == "surface" else EDGES
 
@@ -120,7 +136,8 @@ class _Raster:
 
 
 def _unexplained(stacks, frame, models, lines, buffer, verbose=False):
-    """`stacks` with what `models` predict removed, and nothing within `buffer` of the `lines` already known."""
+    """`stacks` with what the `SlipModel`s `models` predict removed, and nothing within `buffer` of the `lines` already
+    known."""
     points = [np.column_stack(t.resample(200.0, frame).to_local(frame)) for t in lines]
     tree = cKDTree(np.concatenate(points)) if points else None
     out = {}
@@ -145,9 +162,12 @@ def _unexplained(stacks, frame, models, lines, buffer, verbose=False):
         mx, my = (v.ravel() for v in np.meshgrid(gx, gy))
         total = np.zeros((mx.size, 3))
         for model in models:
-            for start in range(0, mx.size, 20_000):
-                part = slice(start, start + 20_000)
-                total[part] += model(mx[part], my[part])
+            clear = _far_enough(mx, my, *_surface_segments(model.mesh), 1.0)
+            total[~clear] = np.nan                           # on a fault's top edge the model has no value
+            clear = np.flatnonzero(clear)
+            for start in range(0, clear.size, 20_000):
+                part = clear[start:start + 20_000]
+                total[part] += model.forward(mx[part], my[part])
         predicted = np.zeros(valid.size)
         for component, look in enumerate(looks):
             field = RegularGridInterpolator((gy, gx), total[:, component].reshape(gy.size, gx.size),
@@ -178,10 +198,15 @@ def _plane(rectangle, frame, margin):
     top = best["top"] - 0.5 * margin * height
     top = 0.0 if top < 500.0 else top
     bottom = best["bottom"] + 0.5 * margin * height
-    trace = rectangle.trace(extend=0.5 * margin)
-    edge = float(np.clip(max(best["length"] * (1 + margin), bottom - top) / 8.0, 750.0, 5e3))
-    return FaultMesh.curved(trace, frame, uniform_dip=float(np.clip(best["dip"], 5.0, 175.0)), top_depth=top,
-                            max_depth=max(bottom, top + 1e3), edge_length=edge)
+    dip = float(np.clip(best["dip"], 5.0, 175.0))
+    length, bottom, rows = best["length"] * (1 + margin), max(bottom, top + 1e3 * np.sin(np.radians(dip))), None
+    edge = float(np.clip(max(length, bottom - top) / 8.0, 750.0, 5e3))
+    width = (bottom - top) / np.sin(np.radians(dip))
+    if bottom - top < 2.0 * edge:           # with one row of triangles every corner is on an edge, held at zero
+        edge = min(edge, max(width / 4.0, length / 40.0))
+        rows = max(int(round(width / edge)), 4) + 1
+    return FaultMesh.curved(rectangle.trace(extend=0.5 * margin), frame, uniform_dip=dip, top_depth=top,
+                            max_depth=bottom, edge_length=edge, down_dip_levels=rows)
 
 
 def _size_field(geometry, s, w, lengths, smallest, largest, factor=1.0):
@@ -294,19 +319,112 @@ def _solve(inversion, sources, senses=None, **kwargs):
 
 
 def _background(sources, obs, engine, ramps):
-    """A quick solve of the sources in hand, to take their part out of the data.
+    """A quick solve of the sources in hand, to take their part out of the data and to see the noise.
 
-    A surface you gave is free at its edges, and with sources still to be found the little smoothing that independent
-    noise asks for lets wild slip there take up their signal. So where there is such a surface, the residuals of a
-    first solve give the noise, and the smoothing is what the evidence picks under it."""
+    The smoothing the evidence picks (ABIC) can be far too weak on real data, the more so with the noise taken as
+    independent. The slip then takes up what is not this fault's: errors along one fault turn up on another, or in
+    place of a source still to be found. So it only gives a first noise model, and the smoothing is cross-validated,
+    as in the last solve."""
     senses = [s.sense for s in sources]
     inversion = _inversion(sources, obs, engine, ramps)
-    first = _solve(inversion, sources, senses, smoothing=_evidence_smoothing(inversion, sources))
-    if not any(s.how == "surface" for s in sources):
-        return first
-    noise = residual_noise(obs, np.asarray(first.residual), ramps)
-    inversion = _inversion(sources, obs, engine, ramps, noise, g=inversion.g)
-    return _solve(inversion, sources, senses, smoothing=_evidence_smoothing(inversion, sources, noise))
+    model = _solve(inversion, sources, senses, smoothing=_evidence_smoothing(inversion, sources))
+    for _ in range(2):
+        noise = residual_noise(obs, np.asarray(model.residual), ramps)
+        inversion = _inversion(sources, obs, engine, ramps, noise, g=inversion.g)
+        model = _solve(inversion, sources, senses, smoothing=None)
+    return model
+
+
+def _first_dips(sources, which, obs, engine, ramps, frame, verbose):
+    """Turn the traced faults `which` to the uniform dips at which all the `sources` together explain the data best;
+    returns the noise there.
+
+    A rectangle fitted to what the other faults leave takes up their errors, and its dip can be far out. Here every
+    fault's slip is free. The noise comes from what is left at the best dips, and the two are repeated until they
+    agree: under independent noise the evidence can lead to quite another dip. Beside a stronger fault the data may
+    not settle a dip at all; one that does not gain what a curved fault would have to (`slipsolve.geometry`) stays
+    vertical."""
+    columns, _ = ramp_columns(obs, ramps)
+    tried = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)           # a dip at which the fault has to be smoothed
+        for k in which:
+            s = sources[k]
+            depth = float(-s.mesh.nodes[:, 2].min())
+            edge = float(np.clip(max(s.trace.length(frame), 2.0 * depth) / 14.0, 1e3, 5e3))
+            for dip in FIRST_DIPS:
+                trial = copy.copy(s)
+                try:
+                    trial.mesh = FaultMesh.curved(s.trace, frame, uniform_dip=float(dip), max_depth=depth,
+                                                  edge_length=edge)
+                    tried[k, dip] = trial, beside([trial], obs, engine, ramps)
+                except ValueError:
+                    continue
+    choices = {k: [dip for j, dip in tried if j == k] for k in which}
+    choices = {k: dips for k, dips in choices.items() if dips}            # (a fault that folds at every one stays)
+    still = {k: beside([s], obs, engine, ramps) for k, s in enumerate(sources) if k not in choices}
+
+    def score(at, noise):
+        designs, priors = zip(*(still[k] if k in still else tried[k, at[k]][1] for k in range(len(sources))))
+        q = block_diag(*priors)
+        ev = GeometryEvidence(obs, q, np.arange(q.shape[0]), columns, covariance=noise)
+        dh, s0 = ev.prepare(obs.ds["los"].values)
+        return float(ev.score(ev.decompose(np.hstack(designs)), dh, s0)["log_evidence"][0])
+
+    def best_of(choices, at, score):
+        """`(dips, log evidence)`: the best of all combinations if they are few, else each in turn until none change."""
+        if np.prod([len(c) for c in choices.values()]) <= 100:
+            every = [dict(zip(choices, dips)) for dips in product(*choices.values())]
+            return max(((trial, score(trial)) for trial in every), key=lambda r: r[1])
+        best = score(at)
+        for _ in range(4):
+            before = dict(at)
+            for k in choices:
+                for dip in choices[k]:
+                    value = score({**at, k: dip}) if dip != at[k] else best
+                    if value > best:
+                        best, at = value, {**at, k: dip}
+            if at == before:
+                break
+        return at, best
+
+    def turned(at, noise):
+        """The best dips, but vertical wherever that costs less than `needed` in all."""
+        known = {}
+
+        def scored(trial):
+            key = tuple(trial[k] for k in choices)
+            if key not in known:
+                known[key] = score(trial, noise)
+            return known[key]
+
+        at, best = best_of(choices, at, scored)
+        left = dict(choices)
+        while True:
+            trials = [(best_of({**left, k: [upright[k]]}, {**at, k: upright[k]}, scored), k)
+                      for k in choices if len(left[k]) > 1]
+            trials = [(value, k, trial) for (trial, value), k in trials if value >= best - needed]
+            if not trials:
+                return at
+            _, k, at = max(trials, key=lambda r: r[0])
+            left[k] = [upright[k]]
+
+    needed = max(REQUIRED_GAIN, GAIN_PER_SAMPLE * obs.n)
+    upright = {k: min(dips, key=lambda dip: abs(dip - 90.0)) for k, dips in choices.items()}
+    at = dict(upright)
+    noise = None
+    for _ in range(3):
+        members = [s if k in still else tried[k, at[k]][0] for k, s in enumerate(sources)]
+        noise = residual_noise(obs, np.asarray(_background(members, obs, engine, ramps).residual), ramps)
+        before, at = at, turned(at, noise)
+        if at == before:
+            break
+    for k in at:
+        sources[k].dip, sources[k].mesh = float(at[k]), tried[k, at[k]][0].mesh
+    if verbose:
+        print("first dips, with the slip on all the faults free: " +
+              ", ".join(f"{sources[k].name} {at[k]:.0f}" for k in at), flush=True)
+    return noise
 
 
 def _shares(model, n_sources):
@@ -415,7 +533,7 @@ def _choose_kinds(sources, which, obs, engine, ramps, noise, verbose):
             scores[kind] = _evidence(inversion, sources, noise, columns)
         single = max(("shear", "opening"), key=scores.get)
         s.used, note = single, ""
-        if scores["mixed"] > scores[single] + MIXED_GAIN:
+        if scores["mixed"] > scores[single] + max(MIXED_GAIN, GAIN_PER_SAMPLE * obs.n):
             s.used = "mixed"
             share = _minor_share(inversion, sources, sources.index(s), noise, columns)
             if share < MIXED_SHARE:
@@ -427,23 +545,46 @@ def _choose_kinds(sources, which, obs, engine, ramps, noise, verbose):
                   f"{scores['mixed']:.1f} -> {s.used}{note}", flush=True)
 
 
-def _along_trace(trace, obs, ramps, frame, engine, kind, *, dip, top, bottom, edge_length):
-    """A fault of uniform `dip` that follows `trace`, and its inversion with the edges held."""
+def beside(others, obs, engine, ramps):
+    """`(design, precision)` of the slip free on the sources `others`, as `GeometryInversion(others=...)` takes it."""
+    inversion = _inversion(others, obs, engine, ramps)
+    q, free = _prior(inversion, others)
+    return inversion.g[:, free], q
+
+
+def _along_trace(trace, obs, ramps, frame, engine, kind, *, dip, top, bottom, edge_length, others=()):
+    """A fault of uniform `dip` that follows `trace`, and its inversion with the edges held, `others` beside it."""
     s = _Source("given", "fault", trace=trace)
     s.mesh = FaultMesh.curved(trace, frame, uniform_dip=float(np.clip(dip, 5.0, 175.0)), top_depth=top,
                               max_depth=bottom, edge_length=float(np.clip(edge_length, 750.0, 5e3)))
     s.used = kind
-    return s, _inversion([s], obs, engine, ramps)
+    return s, _inversion([s, *others], obs, engine, ramps)
 
 
-def trace_by_fit(traces, obs, ramps, frame, *, dip, top, bottom, kind, engine=None, verbose=False):
+def _uphill(score, dip):
+    """Where `score(dip)` is highest, looked for from `dip` in steps of 5 degrees: `(dip, score)`."""
+    tried = {float(dip): score(float(dip))}
+    best = float(dip)
+    for _ in range(5):
+        for angle in (best - 5.0, best + 5.0):
+            if angle not in tried and 5.0 <= angle <= 175.0:
+                tried[angle] = score(angle)
+        if max(tried, key=tried.get) == best:
+            break
+        best = max(tried, key=tried.get)
+    return best, tried[best]
+
+
+def trace_by_fit(traces, obs, ramps, frame, *, dip, top, bottom, kind, engine=None, verbose=False, others=(),
+                 noise=None):
     """Which of `traces`, versions of one fault's trace, the data fit best with a plane-dipping fault along it: the
     index, and each one's log evidence.
 
     The step in the data places a trace only to a fraction of a pixel, while slip on the fault feels smaller errors
     than that, in all the samples near it. So the fit has the last word on whether a trace you gave is moved. Each
     trace is taken with the dip that suits it, looked for from `dip` (a rectangle's, which may be some degrees out):
-    at a wrong dip, a trace displaced to make up for it would win."""
+    at a wrong dip, a trace displaced to make up for it would win. The slip on `others` is free meanwhile. `noise`,
+    if known, is the noise model; else it comes from what the best of them leaves."""
     engine = engine or HalfSpaceTDE()
     deepest = min(bottom * DEEPEST, 40e3)              # a fault cut off short would blur the comparison
     edge = max(float(np.clip(bottom / 4.0, 2e3, 3e3)), float(np.sqrt(traces[0].length(frame) * deepest / 300.0)))
@@ -451,88 +592,105 @@ def trace_by_fit(traces, obs, ramps, frame, *, dip, top, bottom, kind, engine=No
 
     def build(trace, angle):
         s, inversion = _along_trace(trace, obs, ramps, frame, engine, kind, dip=angle, top=top, bottom=deepest,
-                                    edge_length=edge)
+                                    edge_length=edge, others=others)
         s.edges = tuple(side for side in EDGES if side != "bottom")
-        _hold_edges(inversion, [s])
-        return s, inversion
+        _hold_edges(inversion, [s, *others])
+        return [s, *others], inversion
 
     first = [build(trace, dip) for trace in traces]
-    residuals = [np.asarray(_solve(inversion, [s], smoothing=_evidence_smoothing(inversion, [s])).residual)
-                 for s, inversion in first]                  # for the noise: from whichever fits best
-    noise = residual_noise(obs, min(residuals, key=lambda r: _rms(r, obs, ramps)), ramps)
+    if noise is None:                                         # from whichever fits best
+        residuals = [np.asarray(_solve(inversion, members, smoothing=_evidence_smoothing(inversion, members)).residual)
+                     for members, inversion in first]
+        noise = residual_noise(obs, min(residuals, key=lambda r: _rms(r, obs, ramps)), ramps)
 
     def score(built):
-        s, inversion = built
-        return _evidence(inversion, [s], noise, columns)
+        members, inversion = built
+        return _evidence(inversion, members, noise, columns)
 
-    scores = []
-    for trace, solved in zip(traces, first):
-        tried = {float(dip): score(solved)}
-        best = float(dip)
-        for _ in range(5):                              # uphill in steps of 5 degrees
-            for angle in (best - 5.0, best + 5.0):
-                if angle not in tried and 5.0 <= angle <= 175.0:
-                    tried[angle] = score(build(trace, angle))
-            if max(tried, key=tried.get) == best:
-                break
-            best = max(tried, key=tried.get)
-        scores.append(tried[best])
+    scores = [_uphill(lambda angle: score(solved if angle == dip else build(trace, angle)), dip)[1]
+              for trace, solved in zip(traces, first)]
     if verbose:
         print("which trace: log evidence with a fault along each " +
               ", ".join(f"{value - max(scores):+.0f}" for value in scores), flush=True)
     return int(np.argmax(scores)), scores
 
 
-def depth_on_trace(trace, obs, ramps, frame, *, dip, top, bottom, kind, engine=None, verbose=False):
-    """How deep the data ask a traced fault to reach: `bottom`, what one rectangle suggests with its margin, or deeper.
+def depth_on_trace(trace, obs, ramps, frame, *, dip, top, bottom, kind, engine=None, verbose=False, others=(),
+                   noise=None, seek=False):
+    """How deep the data ask a traced fault to reach, `bottom`, what one rectangle suggests with its margin, or deeper,
+    and the dip that was judged at: `(bottom, dip)`.
 
     A rectangle of uniform slip can stop far short of slip that dies out downward, and a mesh built to its bottom then
     cannot hold it. So one mesh along the trace is taken `DEEPEST` times as deep, and the evidence is found with the
     slip held at zero from each of its depth levels down in turn: one mesh for them all, so that the size of the
     elements does not come into it. The answer is the shallowest level within `SAME_EVIDENCE` of the best, if it is
     below `bottom` and the best gains over `bottom` what a curved fault would have to (`slipsolve.geometry`): a fault
-    of one dip that is not quite the true one also gains a little by reaching deeper."""
+    of one dip that is not quite the true one also gains a little by reaching deeper. At a dip that is far out the
+    evidence asks for the wrong depth, and a rectangle's can be where the trace bends: with `seek` the dip that suits
+    the trace is looked for first, from `dip`. The slip on `others` is free meanwhile, and `noise` the noise model, if
+    known."""
     engine = engine or HalfSpaceTDE()
     deepest = min(bottom * DEEPEST, 40e3)
     edge = max(float(np.clip(bottom / 4.0, 1e3, 3.5e3)), float(np.sqrt(trace.length(frame) * deepest / 500.0)))
-    s, inversion = _along_trace(trace, obs, ramps, frame, engine, kind, dip=dip, top=top, bottom=deepest,
-                                edge_length=edge)
-    s.edges = tuple(side for side in EDGES if side != "bottom")
-    _hold_edges(inversion, [s])
-    ends = np.zeros(inversion.mesh.nodes.shape[0], dtype=bool) if inversion.pinned is None else inversion.pinned
-    first = inversion.solve(smoothing=_evidence_smoothing(inversion, [s]), sides=())
-    noise = residual_noise(obs, np.asarray(first.residual), ramps)
     columns, _ = ramp_columns(obs, ramps)
-    down = -inversion.mesh.nodes[:, 2]
-    levels = np.unique(np.round(down, -1))
+    built = {}
+
+    def build(angle):
+        if angle not in built:
+            s, inversion = _along_trace(trace, obs, ramps, frame, engine, kind, dip=angle, top=top, bottom=deepest,
+                                        edge_length=edge, others=others)
+            s.edges = tuple(side for side in EDGES if side != "bottom")
+            _hold_edges(inversion, [s, *others])
+            built[angle] = [s, *others], inversion
+        return built[angle]
+
+    def left(angle):
+        if noise is not None:
+            return noise
+        members, inversion = build(angle)
+        first = _solve(inversion, members, smoothing=_evidence_smoothing(inversion, members))
+        return residual_noise(obs, np.asarray(first.residual), ramps)
+
+    dip = float(dip)
+    if seek:
+        meanwhile = left(dip)
+        dip = _uphill(lambda angle: _evidence(*build(angle)[::-1], meanwhile, columns), dip)[0]
+    noise = left(dip)
+    members, inversion = build(dip)
+    ends = np.zeros(inversion.mesh.nodes.shape[0], dtype=bool) if inversion.pinned is None else inversion.pinned
+    down = np.where(inversion.fault_labels() == 0, -inversion.mesh.nodes[:, 2], -np.inf)       # this fault's nodes
+    levels = np.unique(np.round(down[np.isfinite(down)], -1))
     scores = {}
     for level in levels[2:]:                                     # two rows of nodes to slip on, at the least
         inversion.pinned = ends | (down >= level - 20.0)
-        scores[float(level)] = _evidence(inversion, [s], noise, columns)
+        scores[float(level)] = _evidence(inversion, members, noise, columns)
     chosen = min(level for level, score in scores.items() if score >= max(scores.values()) - SAME_EVIDENCE)
     gain = max(scores.values()) - np.interp(bottom, list(scores), list(scores.values()))
     needed = max(REQUIRED_GAIN, GAIN_PER_SAMPLE * obs.n)
     deeper = chosen > bottom and gain > needed
     if verbose:
-        print("how deep: log evidence with a fault along the trace ending at " +
+        print(f"how deep: log evidence with a fault along the trace, dip {dip:.0f} deg, ending at " +
               ", ".join(f"{level / 1e3:.1f} km {score - max(scores.values()):+.0f}" for level, score in scores.items()) +
               (f" -> the data ask for {chosen / 1e3:.1f} km" if deeper else
                f" -> {bottom / 1e3:.1f} km will do (going deeper gains {max(gain, 0.0):.0f}, and {needed:.0f} is needed)"),
               flush=True)
-    return chosen if deeper else bottom
+    return (chosen if deeper else bottom), dip
 
 
-def kind_on_trace(trace, obs, ramps, frame, *, dip, top, bottom, edge_length, engine=None, verbose=False):
+def kind_on_trace(trace, obs, ramps, frame, *, dip, top, bottom, edge_length, engine=None, verbose=False, others=(),
+                  noise=None):
     """Slip, opening or both on a fault of uniform `dip` that follows `trace`, by the evidence, as
-    `_choose_kinds` does it for sources solved together."""
+    `_choose_kinds` does it for sources solved together. `noise` is the noise model, if known."""
     engine = engine or HalfSpaceTDE()
     s, inversion = _along_trace(trace, obs, ramps, frame, engine, "mixed", dip=dip, top=top, bottom=bottom,
-                                edge_length=min(edge_length, bottom / 6.0))
-    first = _solve(inversion, [s], smoothing=_evidence_smoothing(inversion, [s]))
-    noise = residual_noise(obs, np.asarray(first.residual), ramps)
+                                edge_length=min(edge_length, bottom / 6.0), others=others)
+    members = [s, *others]
+    if noise is None:
+        first = _solve(inversion, members, smoothing=_evidence_smoothing(inversion, members))
+        noise = residual_noise(obs, np.asarray(first.residual), ramps)
     if verbose:
         print("one rectangle wants slip and opening; the same, on a fault along the trace:", flush=True)
-    _choose_kinds([s], [s], obs, engine, ramps, noise, verbose)
+    _choose_kinds(members, [s], obs, engine, ramps, noise, verbose)
     return s.used
 
 
@@ -624,6 +782,8 @@ class Fault:
         if self.how == "surface":
             misfit = self.geometry.misfit
             parts.append(f"points within {misfit:.0f} m rms of the surface")
+        elif self.geometry is not None and self.geometry.dips_alike_text():
+            parts.append(f"the data do not settle its dip ({self.geometry.dips_alike_text()} deg fit about as well)")
         lines.append("   " + "; ".join(parts))
         return "\n".join(lines)
 
@@ -641,6 +801,11 @@ class JointResult:
         source: `"shear"`, `"opening"` or `"mixed"`, over all of them.
         observations: The samples that were inverted.
         topography: The `TopographyTDE` with a DEM, or `None`. Depths are then below its `datum`.
+        rms, rectangles_rms: What the fit and the rectangles it started from leave at the samples, m; the second is
+            `None` with a surface you gave.
+        alike: Other combinations of slip and opening on the buried sources that fit about as well, as rectangles.
+        seams: The `TraceFit` of each step that was taken for an error of one product and not for a fault
+            (`TraceFit.seam`).
     """
 
     route = "joint"
@@ -652,6 +817,8 @@ class JointResult:
         kinds = {f.source for f in faults}
         self.source = kinds.pop() if len(kinds) == 1 else "mixed"
         self.sizes = (smallest, largest)
+        self.rms = self.rectangles_rms = None
+        self.alike, self.seams = [], []
 
     @property
     def mesh(self):
@@ -661,6 +828,14 @@ class JointResult:
     def trace(self):
         """The traces of the faults that have one, a list."""
         return [f.trace for f in self.faults if f.trace is not None]
+
+    def _worse(self):
+        """What to say where the rectangles the fit started from fit better than it does, else `""`."""
+        if self.rectangles_rms is None or self.rms <= WORSE * self.rectangles_rms:
+            return ""
+        return (f"The distributed fit leaves {1e3 * self.rms:.1f} mm rms where the rectangles it started from leave "
+                f"{1e3 * self.rectangles_rms:.1f}: a fault is not where the source is, slips where it should open or "
+                "the reverse (`source=`), or there are more sources (`n_sources=`).")
 
     def summary(self):
         """A short account of the faults found and how well they fit."""
@@ -679,6 +854,15 @@ class JointResult:
                          f"{self.topography.element_size:.0f} m near the sources; data from {self.heights[0]:.0f} to "
                          f"{self.heights[1]:.0f} m elevation). Depths are below {self.topography.datum:.0f} m "
                          "elevation.")
+        if self.alike:
+            words = {"shear": "slip", "opening": "opening"}
+            lines.append("The data do not settle which of the buried sources slip and which open: as rectangles, "
+                         + " or ".join(" and ".join(words[kind] for kind in kinds) for kinds in self.alike)
+                         + " on them fit about as well. Set `source=` if you know what they are.")
+        if self._worse():
+            lines.append("WARNING. " + self._worse())
+        if self.seams:
+            lines.append("WARNING. " + _said_of_seams(self.seams))
         return "\n".join(lines)
 
     def __repr__(self):
@@ -686,6 +870,79 @@ class JointResult:
 
 
 # -- the pipeline ----------------------------------------------------------------------------------------------------
+def _without_seams(lines, frame, seams):
+    """Those of `lines` whose step looks like a fault's. The others (`TraceFit.seam`) are added to the list `seams`."""
+    for line in lines:
+        if line.seam is not None and not any(same_fault(line.trace, other.trace, frame) for other in seams):
+            seams.append(line)
+    return [line for line in lines if line.seam is None]
+
+
+def drawn_traces(stacks, frame, most=1, known=(), seams=None):
+    """The traces of up to `most` faults that `stacks` show by the steps in them, the one with the most motion across it
+    first: a list of `TraceFit`, none of them along a trace of `known`.
+
+    They are `find_traces`' lines. With nothing known, the first is `find_trace`'s single line through the whole scene
+    if that has clearly more motion across it, as along a rupture with gaps, and does not go from one fault to
+    another. Lines that look like an error of one product are left out, and added to the list `seams`."""
+    seams = [] if seams is None else seams
+    lines = [f for f in find_traces(stacks, frame) if is_discontinuity(f) and _stands_out(f, stacks)]
+    lines = _without_seams(lines, frame, seams)
+    if not known:
+        try:
+            whole = find_trace(stacks, frame)
+        except ValueError:                                                                 # no sharp gradient at all
+            whole = None
+        if whole is not None and is_discontinuity(whole) and not joins_faults(whole, lines, frame):
+            if not lines or _motion(whole) > WHOLE_MOTION * _motion(lines[0]):
+                lines = _without_seams([whole], frame, seams) + lines
+    found, taken = [], list(known)
+    for line in lines:
+        if not any(same_fault(line.trace, trace, frame) for trace in taken):
+            found.append(line)
+            taken.append(line.trace)
+    return found[:most]
+
+
+def _redrawn(s, k, model, stacks, frame):
+    """The line of the source `s`, fault `k` of `model`, drawn again in `stacks` less what the other faults add: a
+    `TraceFit`, or `None` if that shows no more of it."""
+    inversion = model.inversion
+    n = inversion.basis.n_basis
+    others = np.tile(inversion.fault_labels() != k, inversion.n_slip // n)
+    x = np.array(model.x)
+    x[:inversion.n_slip][~others] = 0.0
+    rest = type(model)(inversion, x, model.result, model.smoothing, model._smooth, model.options)
+    for found in find_traces(_unexplained(stacks, frame, [rest], [], 0.0), frame):
+        if is_discontinuity(found) and same_fault(found.trace, s.seen, frame):
+            return found if _motion(found) > WHOLE_MOTION * _motion(s.trace_fit) else None
+    return None
+
+
+def _stands_out(found, stacks, share=STEP_SHARE):
+    """Whether the step along the `TraceFit` `found` is a fair `share` of the motion in `stacks`, on one of them at
+    least: the least seams of a product, or of its unwrapping, are steps too."""
+    for name, jump in found.step.items():
+        jump = np.abs(jump[found.detected & np.isfinite(jump)])
+        values = np.asarray(stacks[name].ds["los"].values, dtype=float)
+        largest = np.nanquantile(np.abs(values - np.nanmedian(values)), 0.99)
+        if jump.size and np.median(jump) >= share * largest:
+            return True
+    return False
+
+
+def another_fault(stacks, frame, model, trace, buffer, seams):
+    """The step of another fault in `stacks` away from the `trace` of `model`, or in what the model leaves of them: a
+    `TraceFit` or `None`. Lines that look like an error of one product are added to the list `seams`."""
+    drawn = [] if trace is None else drawn_traces(stacks, frame, 1, [trace], seams)
+    if drawn:
+        return drawn[0]
+    left = _unexplained(stacks, frame, [model], [] if trace is None else [trace], buffer)
+    found = [f for f in find_traces(left, frame)
+             if is_discontinuity(f) and _stands_out(f, left) and _stands_out(f, stacks, HINT_SHARE)]
+    return next(iter(_without_seams(found, frame, seams)), None)
+
+
 def _less(obs, background):
     """`obs` with `background` taken from the data."""
     return Observations(obs.ds.assign(los=("obs", np.asarray(obs.ds["los"].values, dtype=float) - background)))
@@ -741,8 +998,10 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
                    verbose, dem, datum, topography_kwargs):
     """The joint inversion of `slipsolve.auto.invert`, a `JointResult`; see there for the arguments."""
     say = (lambda *a: print(*a, flush=True)) if verbose else (lambda *a: None)
+    seams = []                                          # steps taken for errors of a product
     pixel = max(_scene(stack, frame)[0] for stack in stacks.values())
-    exclude = max(2.0 * pixel, 250.0)
+    # a trace is good to a few hundred metres, and samples nearer than that bend the fault to make up for it
+    exclude = max(2.0 * pixel, 1000.0)
     margin_found = 0.4 if margin is None else float(margin)
     margin_given = 0.0 if margin is None else float(margin)
     solve_kwargs = dict(solve_kwargs or {})
@@ -788,16 +1047,33 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
         if refine and s.trace_fit.detected.any():       # to be chosen between, by the fit
             s.given = _lengthened(trace, frame, s.beyond)
         sources.append(s)
-    if own_sides is not None:
-        for s in sources:
-            s.edges = tuple(own_sides)
     target = max(len(sources), 1)
     if n_sources is not None:
         if n_sources < len(sources):
             raise ValueError(f"n_sources={n_sources}, but {len(sources)} faults are given")
         target = int(n_sources)
 
-    state = {"datum": datum, "heights": None}
+    def draw(found, where):
+        """Another source, on the line `found` in the data."""
+        s = _Source("step", name_of(None, len(sources)), _requested(source, len(sources)), trace_fit=found)
+        extended(s, found.trace)
+        say(f"{s.name}: a trace drawn along a discontinuity in {where}")
+        sources.append(s)
+
+    # All the faults that break the surface are looked for in the data themselves, and solved for together from the
+    # start: with one of them missing, the others take up its motion as best they can, and what they leave misleads
+    if len(sources) < target:
+        known = [s.seen for s in sources if s.seen is not None]
+        for found in drawn_traces(stacks, frame, target - len(sources), known, seams):
+            draw(found, "the data")
+        if seams:
+            warnings.warn(_said_of_seams(seams), RuntimeWarning, stacklevel=3)
+    told = len(seams)
+    if own_sides is not None:
+        for s in sources:
+            s.edges = tuple(own_sides)
+
+    state = {"datum": datum, "heights": None, "noise": None, "alike": []}
 
     def sample():
         lines = [s.trace for s in sources if s.trace is not None]
@@ -813,10 +1089,12 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
         engine = _engine(members, frame, ground, state["datum"], topography_kwargs, own_engine)
         return _background(members, obs, engine, ramps)
 
-    def start(s, obs, background, ramps):
+    def start(s, obs, background, ramps, sampled=True):
         """The best rectangle for `s` on the data less `background`, and a flat mesh there."""
         fit = RectangleInversion(_less(obs, background), source=s.kind or "auto", ramp=ramps, workers=workers,
-                                 seed=seed, particles=particles if s.how == "rectangle" else 0, trace=s.seen,
+                                 seed=seed, particles=particles if s.how == "rectangle" and sampled else 0,
+                                 trace=s.seen,
+                                 hold=s.seen is not None and target > 1,
                                  max_depth=None if max_depth is None else 0.9 * max_depth).fit(verbose=verbose)
         s.rectangle, s.used, s.background = fit, s.kind or fit.source, background
         say(fit.summary())
@@ -835,6 +1113,36 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
                                       edge_length=float(np.clip(max(s.trace.length(frame), 2 * bottom) / 12, 750, 5e3)))
             s.sense = _major(values)
 
+    def search_again(buried):
+        """The `buried` rectangles, found one after the other, once more all at once (`fit_together`). Kept if it leaves
+        less with the slip free to vary: two uniform rectangles can share one fault whose slip dies out at its edges."""
+        def set_to(rectangles, background):
+            for s, fit in zip(buried, rectangles):
+                s.rectangle, s.used, s.mesh = fit, s.kind or fit.source, _plane(fit, frame, margin_found)
+                s.sense = _major((fit.best["strike_slip"], fit.best["dip_slip"], fit.best["opening"]))
+                s.background = background + sum(other.predict(own) for other in rectangles if other is not fit)
+            return _rms(np.asarray(current(sources, obs, ramps).residual), obs, ramps)
+
+        rest = [s for s in sources if s.how != "rectangle"]
+        background = current(rest, obs, ramps).fault_prediction if rest else np.zeros(obs.n)
+        own = _less(obs, background)
+        before, found_in = [s.rectangle for s in buried], [s.background for s in buried]
+        fits = fit_together(own, before, [s.kind or "auto" for s in buried], ramp=ramps, workers=workers, seed=seed,
+                            particles=particles, max_depth=None if max_depth is None else 0.9 * max_depth,
+                            verbose=verbose)
+        for fit in fits:
+            say(fit.summary())
+        was, now = set_to(before, background), set_to(fits, background)
+        say(f"with the slip free to vary these leave {1e3 * now:.1f} mm, those found one after the other "
+            f"{1e3 * was:.1f} mm")
+        if was < now:
+            for s, others in zip(buried, found_in):              # as it was found, now with its uncertainties
+                start(s, obs, others if others.size == obs.n else s.background, ramps)
+            return
+        scores = fits[0].together
+        needed = max(REQUIRED_GAIN, GAIN_PER_SAMPLE * obs.n)
+        state["alike"] = [kinds for kinds, score in scores.items() if score > max(scores.values()) - needed]
+
     # -- where each fault is, roughly ------------------------------------------------------------------------------------
     given = [s for s in sources if s.how == "surface"]
     if given:
@@ -847,7 +1155,7 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
         obs, ramps = sample()
     # A rectangle searched for on its own can move from one fault's trace to another that moves the ground more. So
     # several traced faults are first solved together, vertical, and each is searched for in what the others leave
-    traced = [s for s in sources if s.how == "given"]
+    traced = [s for s in sources if s.how in ("given", "step")]
     together = list(given) + traced
     shares = None
     if len(traced) > 1:
@@ -865,85 +1173,149 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
             background = current(placed, obs, ramps).fault_prediction if placed else np.zeros(obs.n)
         start(s, obs, background, ramps)
         placed.append(s)
+
+    def first_dips():
+        """The dips of the faults with a trace, found together on flat ground."""
+        which = [k for k, s in enumerate(sources) if s.how in ("given", "step")]
+        if which and not (geometry_kwargs or {}).get("dip_bounds"):
+            flat = obs
+            if ground is not None:
+                flat = Observations(obs.ds.assign(elevation=("obs", np.maximum(obs.ds["elevation"].values, 0.0))))
+            state["noise"] = _first_dips(sources, which, flat, own_engine or HalfSpaceTDE(), ramps, frame, verbose)
+
+    def settle():
+        """The first dips, and then each line found in the data drawn again without the other faults' motion, which can
+        hide part of it. Where that shows more of a fault, once more with the longer line."""
+        nonlocal obs, ramps
+        first_dips()
+        longer = {}
+        if len(sources) > 1:
+            model = current(sources, obs, ramps)
+            longer = {k: _redrawn(s, k, model, stacks, frame) for k, s in enumerate(sources) if s.how == "step"}
+            longer = {k: found for k, found in longer.items() if found is not None}
+        if not longer:
+            return
+        for k, found in longer.items():
+            say(f"{sources[k].name}: {found.trace.length(frame) / 1e3:.1f} km of it seen without the others' motion, "
+                f"{sources[k].seen.length(frame) / 1e3:.1f} km before")
+            sources[k].trace_fit = found
+            extended(sources[k], found.trace)
+        obs, ramps = sample()
+        shares = _shares(current(sources, obs, ramps), len(sources))
+        for k in longer:
+            start(sources[k], obs, sum(share for j, share in enumerate(shares) if j != k), ramps)
+        first_dips()
+
+    if len(sources) > 1 or target > 1:
+        settle()
     buffer = max(3.0 * pixel, 1500.0)
     while len(sources) < target:
+        found = None
         if sources:
             model = current(sources, obs, ramps)
-            left = _unexplained(stacks, frame, [model.forward], [s.trace for s in sources if s.trace is not None],
-                                buffer)
+            left = _unexplained(stacks, frame, [model], [s.trace for s in sources if s.trace is not None], buffer)
+            drawn = [f for f in find_traces(left, frame) if is_discontinuity(f) and _stands_out(f, left)]
+            found = next(iter(_without_seams(drawn, frame, seams)), None)
+        if found is not None:
+            draw(found, "what the others leave")
         else:
-            left = stacks
-        found = None
-        try:
-            found = find_trace(left, frame)
-        except ValueError as problem:
-            say(f"no trace: {problem}")
-        k = len(sources)
-        if found is not None and is_discontinuity(found):
-            s = _Source("step", name_of(None, k), _requested(source, k), trace_fit=found)
-            extended(s, found.trace)
-            say(f"{s.name}: a trace drawn along a discontinuity in "
-                f"{'what the others leave' if sources else 'the data'}")
-        else:
-            s = _Source("rectangle", name_of(None, k), _requested(source, k))
-            say(f"{s.name}: no discontinuity: inverting for a buried rectangle")
+            sources.append(_Source("rectangle", name_of(None, len(sources)), _requested(source, len(sources))))
+            say(f"{sources[-1].name}: no discontinuity: inverting for a buried rectangle")
+        s = sources[-1]
         if own_sides is not None:
             s.edges = tuple(own_sides)
-        sources.append(s)
         obs, ramps = sample()
         others = sources[:-1]
         background = current(others, obs, ramps).fault_prediction if others else np.zeros(obs.n)
-        start(s, obs, background, ramps)
+        # its uncertainties only once no other buried source can still move it
+        start(s, obs, background, ramps, sampled=len(sources) == target and all(o.how != "rectangle" for o in others))
+        settle()
+    buried = [s for s in sources if s.how == "rectangle"]
+    if len(buried) > 1:
+        search_again(buried)
+    elif buried and particles and not buried[0].rectangle.sampled:
+        others = [s for s in sources if s is not buried[0]]
+        start(buried[0], obs, current(others, obs, ramps).fault_prediction if others else np.zeros(obs.n), ramps)
 
     # -- the geometry of those not given ---------------------------------------------------------------------------------
     unknown = [s for s in sources if s.how != "surface"]
 
-    def shares_of(obs, ramps):
-        model = current(sources, obs, ramps)
-        return model, _shares(model, len(sources))
-
-    def fit(s, background):
+    def fit(s, background, bends=True):
+        others = [other for other in sources if other is not s]
         own = _less(obs, background)
-        change = _rms(background - s.background, obs, ramps)
-        if change > 0.2 * _rms(np.asarray(own.ds["los"].values), obs, ramps):     # what it started from has changed
+        resampled = s.background.size != background.size                       # a trace found since moved the samples
+        if resampled or (_rms(background - s.background, obs, ramps)
+                         > 0.2 * _rms(np.asarray(own.ds["los"].values), obs, ramps)):    # its start has changed
             start(s, obs, background, ramps)
-        say(f"{s.name}: fitting the fault" + (" to what the others leave" if len(sources) > 1 else ""))
+        say(f"{s.name}: fitting the fault" + (", with the slip on the others free" if others else ""))
+        extra, kwargs = {}, dict(solve_kwargs)
+        if others:
+            kwargs.setdefault("polarity", (0, 0, 0))              # the rectangle's sense may be the others' errors
+            theirs = _engine(others, frame, ground, state["datum"], topography_kwargs, own_engine)
+            extra = dict(others=others, background=background, first_dip=s.dip, first_noise=state["noise"],
+                         beside=beside(others, obs, theirs, ramps))
         trace, geometry, _, _ = _distributed(
-            s.how, s.trace, own, s.rectangle, ramps, frame, margin=margin_found, max_depth=max_depth,
-            edge_length=edge_length, geometry_kwargs=geometry_kwargs, solve_kwargs=dict(solve_kwargs),
-            fit_kwargs=fit_kwargs, ground=ground, datum=state["datum"], topography_kwargs=topography_kwargs,
-            workers=workers, verbose=verbose, ask_again=s.kind is None, given=s.given)
+            s.how, s.trace, obs, s.rectangle, ramps, frame, margin=margin_found, max_depth=max_depth,
+            edge_length=edge_length, geometry_kwargs=geometry_kwargs, solve_kwargs=kwargs,
+            fit_kwargs=fit_kwargs if bends else {**(fit_kwargs or {}), "families": ()}, ground=ground,
+            datum=state["datum"], topography_kwargs=topography_kwargs, workers=workers, verbose=verbose,
+            ask_again=s.kind is None, given=s.given, drawn=s.drawn, **extra)
         if trace is s.given:                            # the trace as given fits better than the moved one
             s.trace_fit.keep()
             s.trace, s.seen = trace, s.trace_fit.trace
+        elif s.given is not None:
+            s.drawn = True
         s.given = None                                  # the choice is made once
-        s.geometry, s.mesh, s.fitted_to = geometry, geometry.mesh, background
+        s.geometry, s.mesh = geometry, geometry.mesh
+        s.fitted_to = background if geometry.beside is None else geometry.beside
+        s.dip = None if s.how == "rectangle" else geometry.planar_dip
+        state["noise"] = geometry.covariance if others and isinstance(geometry.covariance, dict) else state["noise"]
         s.sense = _senses(geometry.model, [s])[0]
 
-    for s in sorted(unknown, key=lambda s: -float(np.sum(s.rectangle.predict(obs) ** 2))):      # the strongest first
-        if len(sources) == 1:
+    def fit_beside(s, model, unless_same=False, **how):
+        """`fit` the source `s` beside the others, whose motion `model` gives, the solve of all of them as they are.
+
+        How the sources share the motion can change with one's new shape, and the next is then fitted, or even searched
+        for, in what is not its own. So the new shape is not taken if all together then leave clearly more. Returns the
+        solve of all of them as they now are."""
+        shares = _shares(model, len(sources))
+        background = sum(share for other, share in zip(sources, shares) if other is not s)
+        left, own = (_rms(v, obs, ramps) for v in (np.asarray(model.residual), shares[sources.index(s)]))
+        if (unless_same or s.stayed) and _rms(background - s.fitted_to, obs, ramps) <= max(left, 0.1 * own):
+            return model
+        was = {name: copy.copy(value) if name == "trace_fit" else value for name, value in vars(s).items()}
+        noise = state["noise"]
+        fit(s, background, **how)
+        after = current(sources, obs, ramps)
+        now = _rms(np.asarray(after.residual), obs, ramps)
+        if now <= WORSE * left or now ** 2 - left ** 2 <= (0.1 * own) ** 2:
+            return after
+        say(f"{s.name}: left as it was: with the new shape all together leave {1e3 * now:.1f} mm, without it "
+            f"{1e3 * left:.1f} mm")
+        vars(s).clear()
+        vars(s).update(was, fitted_to=background, stayed=True)
+        state["noise"] = noise
+        return model
+
+    strongest = sorted(unknown, key=lambda s: -float(np.sum(s.rectangle.predict(obs) ** 2)))
+    if len(sources) == 1:
+        for s in unknown:
             fit(s, np.zeros(obs.n))
-        else:
-            model, shares = shares_of(obs, ramps)
-            fit(s, sum(share for other, share in zip(sources, shares) if other is not s))
-    if unknown and len(sources) > 1:                                  # once more where the others have changed much
-        model, shares = shares_of(obs, ramps)
-        left = _rms(np.asarray(model.residual), obs, ramps)
-        for k, s in enumerate(sources):
-            if s.how == "surface":
-                continue
-            background = sum(share for j, share in enumerate(shares) if j != k)
-            if _rms(background - s.fitted_to, obs, ramps) > max(left, 0.1 * _rms(shares[k], obs, ramps)):
-                fit(s, background)
-                model, shares = shares_of(obs, ramps)
+    elif unknown:
+        # Every fault's uniform dip first: one bends to make up for a wrong dip of another. Then the bends, or if none
+        # are asked for, once more where the others have changed much
+        model = current(sources, obs, ramps)
+        for s in strongest:
+            model = fit_beside(s, model, bends=False)
+        bends = bool((fit_kwargs or {}).get("families", FAMILIES))
+        for s in strongest:
+            model = fit_beside(s, model, unless_same=not bends)
 
     # -- all together ----------------------------------------------------------------------------------------------------
     engine = _engine(sources, frame, ground, state["datum"], topography_kwargs, own_engine)
     if engine.__class__ is TopographyTDE:
         say(engine)
-    inversion = _inversion(sources, obs, engine, ramps)
-    first = _solve(inversion, sources, [s.sense for s in sources], smoothing=_evidence_smoothing(inversion, sources))
-    noise = residual_noise(obs, np.asarray(first.residual), ramps)
+    noise = residual_noise(obs, np.asarray(_background(sources, obs, engine, ramps).residual), ramps)
     # One rectangle's kind, where the fault is curved, can carry some of the other: with the shapes known, ask again
     open_kind = [s for s in sources if s.kind is None]
     if open_kind:
@@ -952,17 +1324,13 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
     if given and own_sides is None:
         _choose_edges(sources, given, obs, engine, ramps, noise, verbose)
 
-    # The weight is the evidence's (ABIC) here, not cross-validation's: with several faults, or edges left free, a
-    # block held out next to one is predicted badly by any model, and cross-validation then smooths far too much
-    chosen_by = "the evidence (ABIC)"
-    if "smoothing" in solve_kwargs:                              # None asks for cross-validation after all
-        chosen_by = "cross-validation" if solve_kwargs["smoothing"] is None else "yours"
+    # Cross-validation, as for one fault: the evidence's weight (ABIC) can be far too weak on real data
+    chosen_by = "cross-validation" if solve_kwargs.get("smoothing") is None else "yours"
 
     def solve(engine):
         inversion = _inversion(sources, obs, engine, ramps, noise)
         kwargs = dict(solve_kwargs)
-        if "smoothing" not in kwargs:
-            kwargs["smoothing"] = _evidence_smoothing(inversion, sources, noise)
+        kwargs.setdefault("smoothing", None)
         return inversion, _solve(inversion, sources, [s.sense for s in sources], **kwargs)
 
     smallest = largest = None
@@ -994,4 +1362,18 @@ def invert_sources(stacks, *, traces, surfaces, n_sources, source, frame, points
         peaks = float(magnitude.max()), float(apart[np.argmax(np.abs(apart))])
         faults.append(Fault(s, s.mesh, slip[a:b, 0], slip[a:b, 1], opening[a:b], shear_modulus, peaks))
     topography = engine if isinstance(engine, TopographyTDE) else None
-    return JointResult(faults, model, obs, topography, state["heights"], smallest, largest, chosen_by)
+    result = JointResult(faults, model, obs, topography, state["heights"], smallest, largest, chosen_by)
+    result.rms = _rms(np.asarray(model.residual), obs, ramps)
+    result.alike = [kinds for kinds in state["alike"] if sorted(kinds) != sorted(s.used for s in buried)]
+    result.seams = seams
+    if not given:
+        columns, _ = ramp_columns(obs, ramps)                      # the size of each rectangle's motion is free
+        g = np.column_stack([columns] + [s.rectangle.predict(obs) for s in sources])
+        weight, observed = np.sqrt(np.asarray(obs.ds["weight"].values, dtype=float)), np.asarray(obs.ds["los"].values)
+        sizes = np.linalg.lstsq(g * weight[:, None], observed * weight, rcond=None)[0]
+        result.rectangles_rms = _rms(observed - g @ sizes, obs, ramps)
+        if result._worse():
+            warnings.warn(result._worse(), RuntimeWarning, stacklevel=3)
+    if len(seams) > told:                                       # more of them in what the faults leave
+        warnings.warn(_said_of_seams(seams[told:]), RuntimeWarning, stacklevel=3)
+    return result

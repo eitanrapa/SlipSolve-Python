@@ -546,7 +546,7 @@ def test_a_unit_contrast_is_the_plain_sweep(setup):
                     contrast=RigidityContrast(trace, ratio=1.0, frame=frame))
     np.testing.assert_allclose(unit.design((70.0,)), plain.design((70.0,)), rtol=1e-13, atol=0)
     assert unit.evidence((70.0,))["log_evidence"] == pytest.approx(
-        plain.evidence((70.0,))["log_evidence"], rel=1e-12)
+        plain.evidence((70.0,))["log_evidence"], rel=1e-10)          # numpy 2.5 with scipy 1.18: 1e-12 apart
     assert unit._combination((70.0,)) == (70.0, 1.0)
 
 

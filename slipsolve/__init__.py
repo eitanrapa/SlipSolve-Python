@@ -30,9 +30,9 @@ model.save("model.slip.zip")
 ```
 
 A dike or an opening crack is solved for with `SlipInversion(..., tensile=True)`. Where the trace or the fault's
-shape is not known well, the data can give them too: `refine_trace` (or `find_trace`) puts the trace on the step
-in the rasters, and `GeometryInversion` finds how the dip varies along strike and with depth, adding curvature
-only as far as the data require it.
+shape is not known well, the data can give them too: `refine_trace` puts the trace on the step in the rasters
+(`find_trace` and `find_traces` draw it there), and `GeometryInversion` finds how the dip varies along strike and with
+depth, adding curvature only as far as the data require it.
 
 `invert` does the whole job from the rasters alone. It draws the trace along the displacement discontinuity, or,
 if there is none, finds the best buried rectangle by a Bayesian inversion (`RectangleInversion`) and uses it as the
@@ -48,7 +48,7 @@ result.model.save("model.slip.zip")
 
 Faults and dikes whose geometry you know can be given as points on them; they are meshed, finely where the data resolve
 detail, and only the slip or opening is solved for. Several faults are solved for together, given by their surfaces, by
-their traces, or found in the data one after another:
+their traces, or found in the data:
 
 ```python
 result = invert(grids, surfaces="faults.txt")          # lon lat depth_km, a GMT segment for each
@@ -86,10 +86,11 @@ Main entry points:
 - Faults of given geometry, and several faults: `invert(surfaces=...)`, from
   points (`PointSurface`, `read_surfaces`, `fit_surface`), and `JointResult`.
 - Unknown geometry: `invert` (all of the below, from the data alone),
-  `refine_trace` and `find_trace` (the surface trace, from the displacement
-  step), `RectangleInversion` (the posterior of one rectangular dislocation,
-  for a buried source) and `GeometryInversion` (the dip field, from a
-  non-linear search scored by the data's marginal likelihood).
+  `refine_trace`, `find_trace` and `find_traces` (the surface trace or traces,
+  from the displacement step), `RectangleInversion` (the posterior of one
+  rectangular dislocation, for a buried source) and `GeometryInversion` (the
+  dip field, from a non-linear search scored by the data's marginal
+  likelihood).
 - The solve: `SlipInversion` returns a `SlipModel`, which reports the fit and
   moment, forward-models, exports and saves.
 - Choosing and judging a model: `blocked_cv_curve` and `gcv_curve` (the
@@ -140,7 +141,7 @@ from .diagnostics import (
     ramp_sweep,
     scene_report,
 )
-from .discontinuity import TraceFit, find_trace, refine_trace
+from .discontinuity import TraceFit, find_trace, find_traces, refine_trace
 from .evidence import GeometryEvidence, smoothing_precision
 from .frame import LocalFrame
 from .geometry import DipField, GeometryFit, GeometryInversion
@@ -361,6 +362,7 @@ __all__ = [
     "GeometryInversion",
     "TraceFit",
     "find_trace",
+    "find_traces",
     "fit_surface",
     "invert",
     "refine_trace",

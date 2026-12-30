@@ -74,6 +74,11 @@ REQUIRED_GAIN = 5.0
 #: hundred samples such errors are worth ten nats or so of spurious curvature.
 GAIN_PER_SAMPLE = 0.03
 
+#: The same where the trace is known roughly only (`trace_sigma`). What is left of its error still looks like curvature:
+#: flat simulated faults on traces drawn from the data gained up to 0.04 by it. Of four listric ones two gained 0.3 and
+#: 0.8; the other two, bent less, gained no more than the flat ones and are reported flat.
+GAIN_PER_SAMPLE_DRAWN = 0.08
+
 #: The kinds of curvature tried. `listric`: the dip varies with depth only; `along-strike`: along strike
 #: only; `both`: with both.
 FAMILIES = ("listric", "along-strike", "both")
@@ -87,6 +92,13 @@ REFERENCE_MARGIN = 0.3
 
 #: The smoothness of the curved fit whose residuals the noise model is estimated from.
 PILOT_TAU = 10.0
+
+#: With `trace_sigma`, how far apart (metres) along a trace its errors are independent: about as far as they are along
+#: a line that `slipsolve.discontinuity` draws. And the most places at which they are looked for.
+TRACE_SPACING, TRACE_KNOTS = 5e3, 20
+
+#: How far (degrees) the best uniform dip must move under the noise found for it to count as another peak.
+NEW_PEAK = 7.5
 
 _GAUSS = np.polynomial.legendre.leggauss(6)
 _DIP_CLIP = (2.0, 178.0)              # a spline may overshoot its knots; cot(dip) must stay finite
@@ -422,14 +434,22 @@ def _slip_prior(mesh, ratios, sides, components, shear):
 
 
 class _Scorer:
-    """The evidence of element design matrices under one slip prior and one noise model."""
+    """The evidence of element design matrices under one slip prior and one noise model.
 
-    def __init__(self, obs, mesh, covariance, ramp, sides, ratios, components, shear):
+    With `others`, `(design, precision)` of faults that stay where they are, their slip is free too, and integrated
+    out beside this fault's."""
+
+    def __init__(self, obs, mesh, covariance, ramp, sides, ratios, components, shear, others=None):
         q, free = _slip_prior(mesh, ratios, sides, components, shear)
         projection = NodeBasis(mesh).projection()
         self.to_nodes = sp.block_diag([projection] * components, format="csc")[:, free].tocsr()
         self.columns, _ = ramp_columns(obs, ramp)
-        self.ev = GeometryEvidence(obs, q, free, self.columns, covariance=covariance)
+        self.own = free.size                                 # the first columns of a design are this fault's
+        self.beside = np.zeros((obs.ds.sizes["obs"], 0)) if others is None else np.asarray(others[0], dtype=float)
+        if others is not None:
+            q = block_diag(q, others[1])
+        self.ev = GeometryEvidence(obs, q, np.arange(q.shape[0]), self.columns, covariance=covariance)
+        self.beside_white = self.white(self.beside)
         self.data = np.asarray(obs.ds["los"].values, dtype=float)
         self.dh, self.s0 = self.ev.prepare(self.data)
         self.covariance = covariance
@@ -442,14 +462,19 @@ class _Scorer:
         """The free nodal columns of an element design."""
         return np.asarray((self.to_nodes.T @ a.T).T)
 
+    def decompose(self, a):
+        """The evidence's decomposition of a whitened element design, the other faults' beside it."""
+        design = self.nodal(a)
+        return self.ev.decompose_whitened(np.hstack([design, self.beside_white]) if self.beside.shape[1] else design)
+
     def evaluate(self, a):
         """`(log_evidence, dec)` of a whitened element design."""
-        dec = self.ev.decompose_whitened(self.nodal(a))
+        dec = self.decompose(a)
         return float(self.ev.score(dec, self.dh, self.s0)["log_evidence"][0]), dec
 
     def misfit(self, a):
         """The squared whitened misfit of a whitened element design at its posterior-mean slip and best ramp."""
-        dec = self.ev.decompose_whitened(self.nodal(a))
+        dec = self.decompose(a)
         alpha2 = self.ev.score(dec, self.dh, self.s0)["alpha2"]
         r = self.dh[:, 0] - dec["gh"] @ self.ev.posterior_mean(dec, self.dh, alpha2)[:, 0]
         return float(r @ r)
@@ -458,13 +483,19 @@ class _Scorer:
         """The squared whitened misfit of the displacements `predicted` at the samples, with the best ramp."""
         return float(self.ev.prepare(self.data - predicted)[1][0])
 
+    def _slip(self, g):
+        """The posterior-mean slip of element design `g`: this fault's, then the others'."""
+        dec = self.decompose(self.white(g))
+        return self.ev.posterior_mean(dec, self.dh, self.ev.score(dec, self.dh, self.s0)["alpha2"])[:, 0]
+
+    def of_others(self, g):
+        """What the other faults' slip adds at the samples, with this fault's element design `g`."""
+        return self.beside @ self._slip(g)[self.own:]
+
     def residual(self, g):
         """Data minus the posterior-mean slip and best ramp of element design `g`, unwhitened."""
-        a = self.white(g)
-        dec = self.ev.decompose_whitened(self.nodal(a))
-        alpha2 = self.ev.score(dec, self.dh, self.s0)["alpha2"]
-        slip = self.ev.posterior_mean(dec, self.dh, alpha2)[:, 0]
-        r = self.data - self.nodal(g) @ slip
+        slip = self._slip(g)
+        r = self.data - self.nodal(g) @ slip[:self.own] - self.beside @ slip[self.own:]
         ramp = self.ev.ramp_coefficients(r)
         if ramp.size:
             r = r - self.columns @ ramp[:, 0]
@@ -553,6 +584,9 @@ class GeometryInversion:
             fit's residuals (`slipsolve.covariance.fit_reml`); correlated InSAR noise treated as independent
             makes curvature look far better supported than it is. A `CovarianceModel` or `{track: model}` uses
             yours; `None` takes independent noise with the samples' weights.
+        first_noise: With `covariance="auto"`, the noise to take until the fit's residuals give it: a `CovarianceModel`
+            or `{track: model}`, as `RectangleFit.noise` of a simpler source. By default independent noise with the
+            samples' weights, which can pull the first fit, and so the noise taken from it, far off.
         knots: `(along strike, in depth)` knots of the dip field. By default one along strike per two down-dip
             widths of trace (2 to 8) and 4 in depth. The smoothness prior, not the knot count, limits curvature.
         trace_smoothing: How much smoother than the trace the fault is at depth: at depth `z`, bends of the trace
@@ -567,6 +601,11 @@ class GeometryInversion:
         bend: With `shift_sigma` and `tilt_sigma`, let the curved candidates that vary along strike also bend the
             fault in map view, the strike changing by about `tau` degrees over one down-dip width. For a trace that was
             inferred rather than observed.
+        trace_sigma: If given (without `shift_sigma`), the trace is itself known to so many metres only, a standard
+            deviation that is independent every 5 km along it, and the fault moves sideways with it. The flat fault
+            may use that as the curved ones do, so a bend is not taken for what is the trace's error. For a trace
+            drawn from the data. With boundary elements (`slipsolve.topography.TopographyTDE`), which are built to the
+            trace, the fault stays on it, and only the evidence asked of a bend is raised.
         dip_prior: `(mean, standard deviation)` in degrees of a Gaussian prior on the fault's average dip, as from
             `slipsolve.rectangle.RectangleInversion`. By default the average dip is unconstrained.
         pivot: `(depth, dip)`: whatever the dip field, the fault at this depth stays where a plane of this dip from
@@ -576,6 +615,10 @@ class GeometryInversion:
             the best rectangle. Curvature is then added only if the data have structure that source misses: its
             misfit must exceed that of distributed slip on a flat fault by 30%. An evidence gain without that comes
             from the limits of the slip mesh and the noise model.
+        others: `(design, precision)` of other faults that stay where they are: the nodal design matrix of the slip
+            free on them, and its smoothing prior (`slipsolve.joint.beside`). That slip is integrated out beside this
+            fault's, so this geometry is judged on what the faults explain together. `obs` is then all the data, and
+            what the others add is taken from it only for the final slip.
         workers: Processes for the Green's functions. A script that uses more than one must guard its entry
             point with ``if __name__ == "__main__":``.
     """
@@ -585,7 +628,8 @@ class GeometryInversion:
                  shear=True, tensile=False, ts_ratio=1.0, ss_ratio=1.0, ds_ratio=1.0,
                  sides=("bottom", "left", "right"), covariance="auto", knots=None, trace_smoothing=2.0,
                  depth_smoothing=1.0, dip_bounds=DIP_BOUNDS, shift_sigma=None, workers=None, tilt_sigma=None,
-                 bend=False, dip_prior=None, pivot=None, reference=None):
+                 bend=False, trace_sigma=None, dip_prior=None, pivot=None, reference=None, others=None,
+                 first_noise=None):
         engine = HalfSpaceTDE() if engine is None else engine
         if not isinstance(engine, (HalfSpaceTDE, LayeredTDE)):
             raise ValueError("the geometry search moves bare triangles about, which HalfSpaceTDE and LayeredTDE "
@@ -616,7 +660,7 @@ class GeometryInversion:
         if not (covariance is None or isinstance(covariance, (CovarianceModel, dict))
                 or (isinstance(covariance, str) and covariance in ("auto", "weights"))):
             raise ValueError(f"covariance must be 'auto', None, a CovarianceModel or a mapping; got {covariance!r}")
-        self.covariance = covariance
+        self.covariance, self.first_noise = covariance, first_noise
         self.dip_bounds = (float(dip_bounds[0]), float(dip_bounds[1]))
         if not 0 < self.dip_bounds[0] < self.dip_bounds[1] < 180:
             raise ValueError(f"dip_bounds must lie within (0, 180), got {dip_bounds}")
@@ -627,8 +671,12 @@ class GeometryInversion:
             raise ValueError("tilt_sigma and bend need shift_sigma")
         if self.bend and self.tilt_sigma is None:
             raise ValueError("bend needs tilt_sigma")
-        for name, value in (("shift_sigma", self.shift_sigma), ("tilt_sigma", self.tilt_sigma)):
-            if value is not None and not value > 0:
+        self.trace_sigma = None if trace_sigma is None else float(trace_sigma)
+        if self.trace_sigma is not None and self.shift_sigma is not None:
+            raise ValueError("give trace_sigma or shift_sigma, not both")
+        self.leaves_trace = self.trace_sigma is not None and not getattr(engine, "own_surface", False)
+        for name in ("shift_sigma", "tilt_sigma", "trace_sigma"):
+            if getattr(self, name) is not None and not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
         self.dip_prior = None if dip_prior is None else (float(dip_prior[0]), float(dip_prior[1]))
         if self.dip_prior is not None and not (0 < self.dip_prior[0] < 180 and self.dip_prior[1] > 0):
@@ -640,6 +688,13 @@ class GeometryInversion:
         self.reference = None if reference is None else np.asarray(reference, dtype=float)
         if self.reference is not None and self.reference.shape != (obs.ds.sizes["obs"],):
             raise ValueError(f"reference must give one displacement per sample ({obs.ds.sizes['obs']})")
+        self.others = others
+        if others is not None:
+            design, precision = (np.asarray(part, dtype=float) for part in others)
+            if design.ndim != 2 or design.shape[0] != obs.ds.sizes["obs"] or precision.shape != (design.shape[1],) * 2:
+                raise ValueError(f"others is (design, precision): {obs.ds.sizes['obs']} rows by the parameters of the "
+                                 f"other faults, and their square precision; got {design.shape} and {precision.shape}")
+            self.others = design, precision
 
         length, width = self.shape.length, float(self.depths[-1])
         if knots is None:
@@ -659,11 +714,16 @@ class GeometryInversion:
         self.average = np.kron(mass_d.sum(axis=1), mass_s.sum(axis=1)) / (length * width)
         self._offset_terms(length, width)
         self.offsets = _Offsets(self.shape.s, self.shape.z, self.s_knots, self.depth_knots,
-                                self.sideways(self.shape.s), self.pivot)
+                                self.sideways(self.shape.s, self.shape.z), self.pivot)
 
     def _offset_terms(self, length, width):
         """The sideways offset: its basis along strike, the prior on its mean and its slope, and on its bending."""
         self.bend_knots = None
+        if self.leaves_trace:
+            n = int(np.clip(round(length / TRACE_SPACING) + 1, 2, TRACE_KNOTS))
+            self.bend_knots = np.linspace(0.0, length, n)
+            self.offset_prior, self.bending = np.eye(n) / self.trace_sigma ** 2, np.zeros((n, n))
+            return
         if self.shift_sigma is None:
             self.offset_prior, self.bending = np.zeros((0, 0)), np.zeros((0, 0))
             return
@@ -685,16 +745,28 @@ class GeometryInversion:
         bend = _cardinal(self.bend_knots, points, 2)
         self.bending = (bend.T * weights) @ bend * width ** 2 / length   # strike change over a width, radians^2
 
-    def sideways(self, s):
-        """The basis `(len(s), k)` of the sideways offset at arc lengths `s` along the trace."""
+    def sideways(self, s, depth=0.0):
+        """The basis `(len(s), k)` of the sideways offset at arc lengths `s` along the trace. An error of the trace
+        (`trace_sigma`) is smoothed with `depth` as the trace itself is."""
         s = np.asarray(s, dtype=float)
+        if self.leaves_trace:
+            depth = np.broadcast_to(np.asarray(depth, dtype=float), s.shape)
+            fine = np.linspace(0.0, self.bend_knots[-1], 1001)
+            basis = _cardinal(self.bend_knots, fine)
+            out = np.empty((s.size, basis.shape[1]))
+            for z in np.unique(depth):
+                at = depth == z
+                for j, values in enumerate(basis.T):
+                    grid, smooth, _ = _smoothed_trace(values, 0.0 * fine, fine, self.shape.trace_smoothing * z)
+                    out[at, j] = np.interp(s[at], grid, smooth)
+            return out
+        if self.bend_knots is not None:
+            return _cardinal(self.bend_knots, np.clip(s, self.bend_knots[0], self.bend_knots[-1]))
         if self.shift_sigma is None:
             return np.zeros((s.size, 0))
         if self.tilt_sigma is None:
             return np.ones((s.size, 1))
-        if not self.bend:
-            return np.column_stack([np.ones(s.size), s - 0.5 * self.shape.length])
-        return _cardinal(self.bend_knots, np.clip(s, self.bend_knots[0], self.bend_knots[-1]))
+        return np.column_stack([np.ones(s.size), s - 0.5 * self.shape.length])
 
     # -- candidates -------------------------------------------------------------------------------------------------
     def _candidate(self, family, tau):
@@ -727,10 +799,13 @@ class GeometryInversion:
 
     def _offset_family(self, family, tau):
         """`(zc, scale, bound, bending precision)` of one candidate's offset coordinates."""
+        shift_unit = np.radians(1.0) * self.depths[-1]             # a trust radius of one degree of dip at depth
+        if self.leaves_trace:
+            n = self.bend_knots.size
+            return np.eye(n), np.full(n, shift_unit), np.full(n, 3.0 * self.trace_sigma), np.zeros((n, n))
         if self.shift_sigma is None:
             empty = np.zeros(0)
             return np.zeros((0, 0)), empty, empty, np.zeros((0, 0))
-        shift_unit = np.radians(1.0) * self.depths[-1]             # a trust radius of one degree of dip at depth
         if self.tilt_sigma is None:
             return np.ones((1, 1)), np.array([shift_unit]), np.array([5.0 * self.shift_sigma]), np.zeros((1, 1))
         slope = np.radians(self.tilt_sigma)
@@ -786,7 +861,7 @@ class GeometryInversion:
         posterior = value - candidate.penalty(phi)
         if not gradient:
             return posterior, value, None
-        m = scorer.ev.gradient(dec, scorer.dh, scorer.s0)
+        m = scorer.ev.gradient(dec, scorer.dh, scorer.s0)[:, :scorer.own]
         per_element = np.asarray((scorer.to_nodes @ m.T).T)                    # d L / d element design
         nodes = np.zeros(h.size)
         for k in range(3):
@@ -817,7 +892,7 @@ class GeometryInversion:
 
         out = minimize(negative, np.zeros(phi.size), jac=True, method="L-BFGS-B",
                        bounds=list(zip(np.minimum(low, 0.0), np.maximum(high, 0.0))),
-                       options={"maxiter": 60, "ftol": 1e-12, "gtol": 1e-5})
+                       options={"maxiter": 60, "ftol": 1e-7, "gtol": 1e-5})      # the gain looked for is 0.02
         return phi + scale * out.x, -float(out.fun), float(np.abs(out.x).max())
 
     def _maximise(self, candidate, phi, lin, scorer, radius=8.0, max_iter=25):
@@ -905,28 +980,50 @@ class GeometryInversion:
         along, down = self.s_knots.size > 1, self.depth_knots.size > 1
         return {"listric": down, "along-strike": along, "both": along and down}[family]
 
-    def _planar(self, dips, scorer, verbose):
-        """The best uniform dip on a grid of `dips`, then refined: `(candidate, phi, lin)`."""
+    def _planar(self, dips, scorer, verbose, designs, keep=(None, 0.0)):
+        """The best uniform dip on a grid of `dips`, then refined: `(candidate, phi, lin, scan)`, `scan` the log
+        evidence at each. `designs` keeps the design at each dip, for the next grid under another noise model, and
+        `keep` is `(dip, gain)`: a dip to start from unless another has that much more log evidence."""
         candidate = self._candidate("planar", 0.0)
-        best = None
+        scan, starts = {}, {}
         for dip in dips:
             phi = candidate.start(np.full(self.s_knots.size * self.depth_knots.size, float(dip)),
                                   np.zeros(self.offset_prior.shape[0]))
             try:
-                mesh, g, h = self._exact(candidate, phi)
+                if dip not in designs:
+                    designs[dip] = self._exact(candidate, phi)
+                mesh, g, h = designs[dip]
                 value = scorer.evaluate(scorer.white(g))[0]
             except (ValueError, np.linalg.LinAlgError) as error:
                 _say(verbose, f"  dip {dip:6.1f}: not possible ({error})")
                 continue
             _say(verbose, f"  dip {dip:6.1f}: log evidence {value:.1f}")
-            if best is None or value > best[0]:
-                best = (value, phi, mesh, g, h)
-        if best is None:
+            scan[float(dip)], starts[float(dip)] = float(value), phi
+        if not scan:
             raise ValueError("no uniform dip in the grid gives a usable fault; check the trace and the depth range")
-        _, phi, mesh, g, h = best
-        lin = self._linearise(mesh, g, h)
-        phi, lin = self._maximise(candidate, phi, lin, scorer)
-        return candidate, phi, lin
+        dip = max(scan, key=scan.get)
+        if keep[0] in scan and scan[dip] - scan[keep[0]] <= keep[1]:
+            dip = float(keep[0])
+        lin = self._linearise(*designs[dip])
+        phi, lin = self._maximise(candidate, starts[dip], lin, scorer)
+        return candidate, phi, lin, scan
+
+    def _noise_beside(self, planar, scorer, families, max_iter):
+        """`(noise, warm)`: the noise model from the residuals about the uniform-dip solution `planar`, and the curved
+        fit they came from.
+
+        A uniform dip's residuals hold whatever geometry it misses, which would inflate the noise and hide curvature:
+        so they are taken from a moderately smooth curved fit instead."""
+        candidate, phi, lin, _ = planar
+        family = next((f for f in ("both", "listric", "along-strike") if f in families and self._possible(f)), None)
+        warm, residual_design = {}, lin.g
+        if family is not None:
+            pilot = self._candidate(family, PILOT_TAU)
+            point, pilot_lin = self._maximise(pilot, pilot.start(*candidate.split(phi)), lin.copy(), scorer,
+                                              max_iter=max_iter)
+            warm[(family, PILOT_TAU)] = point
+            residual_design = pilot_lin.g
+        return self._noise(scorer.residual(residual_design)), warm
 
     def _search(self, scorer, planar, families, taus, required_gain, max_iter, verbose, warm):
         """Every candidate of every family, from the uniform-dip solution up the ladder of `taus`."""
@@ -986,7 +1083,7 @@ class GeometryInversion:
         return self.shape.mesh(np.zeros(self.shape.s.size))
 
     def fit(self, initial_dip=None, taus=DEFAULT_TAUS, required_gain=None, families=FAMILIES,
-            slip_edge_length=None, slip_depths=None, solve_kwargs=None, max_iter=25, verbose=False):
+            slip_edge_length=None, slip_depths=None, solve_kwargs=None, max_iter=25, keep_dip=None, verbose=False):
         """Search the geometry, choose the smoothest one the data allow, and solve for its slip.
 
         Args:
@@ -994,14 +1091,17 @@ class GeometryInversion:
                 both senses of dip.
             taus: The smoothness priors to try for curved faults, degrees.
             required_gain: Natural-log evidence a curved fault must gain over the uniform dip to be preferred (3 is
-                odds of 20 to 1, 5 of 150 to 1). By default 5, or 3 per 100 data samples if that is more. Raise it to
-                ask more of curvature, lower it to believe the noise model and the slip mesh further.
+                odds of 20 to 1, 5 of 150 to 1). By default 5, or 3 per 100 data samples if that is more (8 per 100 with
+                `trace_sigma`). Raise it to ask more of curvature, lower it to believe the noise model and the slip mesh
+                further.
             families: Which curvature to try; see `FAMILIES`. `()` gives the best uniform dip alone.
             slip_edge_length, slip_depths: A finer mesh for the final slip model on the fitted surface.
             solve_kwargs: Keywords for the final `SlipInversion.solve` (`strike`, `dip`, `polarity`, `opening`,
                 `smoothing`, ...). By default the smoothing is cross-validated with a noise model, and otherwise the
                 one the evidence favours.
             max_iter: Trust-region steps per candidate.
+            keep_dip: A dip to start from unless another of the grid gains over it what a curved fault would have to:
+                for a fault whose dip the data may not settle.
             verbose: Print progress.
 
         Returns:
@@ -1013,38 +1113,46 @@ class GeometryInversion:
                 initial_dip = self.dip_prior[0]
             dips = ([float(initial_dip)] if initial_dip is not None else
                     [d for d in np.arange(15.0, 166.0, 15.0) if self.dip_bounds[0] <= d <= self.dip_bounds[1]])
+            if keep_dip is not None and initial_dip is None:
+                dips = sorted({*dips, float(keep_dip)})
+            needed, margin = max(REQUIRED_GAIN, GAIN_PER_SAMPLE * self.obs.n), REQUIRED_GAIN
+            to_bend = needed if self.trace_sigma is None else max(needed, GAIN_PER_SAMPLE_DRAWN * self.obs.n)
+            if required_gain is not None:
+                needed = margin = to_bend = float(required_gain)
+            keep = (keep_dip, needed)
             estimate = isinstance(self.covariance, str) and self.covariance == "auto"
             covariance = "weights" if (self.covariance is None or estimate) else self.covariance
+            if estimate and self.first_noise is not None:
+                covariance = self.first_noise
 
-            _say(verbose, "uniform dip, independent noise:" if estimate else "uniform dip:")
-            scorer = self._scorer(flat, covariance)
-            candidate, phi, lin = self._planar(dips, scorer, verbose)
+            independent = estimate and self.first_noise is None
+            _say(verbose, "uniform dip, independent noise:" if independent else "uniform dip:")
+            scorer, designs = self._scorer(flat, covariance), {}
+            planar = self._planar(dips, scorer, verbose, designs, keep)
             warm = {}
             if estimate:
-                # A uniform dip's residuals hold whatever geometry it misses, which would inflate the noise and
-                # hide curvature: take the noise from the residuals of a moderately smooth curved fit instead.
-                family = next((f for f in ("both", "listric", "along-strike") if f in families and self._possible(f)),
-                              None)
-                residual_design = lin.g
-                if family is not None:
-                    pilot = self._candidate(family, PILOT_TAU)
-                    point, pilot_lin = self._maximise(pilot, pilot.start(*candidate.split(phi)), lin.copy(), scorer,
-                                                      max_iter=max_iter)
-                    warm[(family, PILOT_TAU)] = point
-                    residual_design = pilot_lin.g
-                covariance = self._noise(scorer.residual(residual_design))
+                covariance, warm = self._noise_beside(planar, scorer, families, max_iter)
                 _say(verbose, f"noise from the residuals: {_noise_text(covariance)}")
+                if len(dips) > 1:
+                    # The evidence can have several peaks over dip, and which is highest turns on the noise: so the
+                    # grid is looked at again under the noise found, and that taken anew if another peak now leads.
+                    scorer = self._scorer(planar[2].mesh, covariance)
+                    again = self._planar(dips, scorer, verbose, designs, keep)
+                    if abs(again[1][0] - planar[1][0]) > NEW_PEAK:
+                        planar = again
+                        covariance, warm = self._noise_beside(planar, scorer, families, max_iter)
+                        _say(verbose, "another dip leads under that noise; the noise from there: "
+                                      f"{_noise_text(covariance)}")
+                    else:
+                        planar = again
+            candidate, phi, lin, scan = planar
             scorer = self._scorer(lin.mesh, covariance)           # the slip prior on the best uniform-dip fault
             phi, lin = self._maximise(candidate, phi, lin, scorer)
-            if required_gain is None:
-                needed, margin = max(REQUIRED_GAIN, GAIN_PER_SAMPLE * self.obs.n), REQUIRED_GAIN
-            else:
-                needed = margin = float(required_gain)
             records = self._search(scorer, (candidate, phi, lin), families, taus, needed, max_iter, verbose,
                                    warm=warm)
 
             highest = max(r["log_evidence"] for r in records)
-            if highest - records[0]["log_evidence"] <= needed:
+            if highest - records[0]["log_evidence"] <= to_bend:
                 chosen = records[0]
             else:
                 eligible = [r for r in records[1:] if r["log_evidence"] >= highest - margin]
@@ -1055,15 +1163,24 @@ class GeometryInversion:
                 if ratio <= 1.0 + REFERENCE_MARGIN:
                     chosen, spared = records[0], ratio
                     _say(verbose, f"no curvature: the reference source fits nearly as well (misfit ratio {ratio:.2f})")
+            beside = None
+            if self.others is not None:
+                mesh = self.shape.mesh(self.offsets(chosen["theta"], chosen["c"]))
+                beside = scorer.of_others(self._assemble([mesh.vertices])[0])
         finally:
             self._assemble.close()
-        fit = GeometryFit(self, chosen, records, covariance, float(needed))
-        fit.reference_ratio = spared
+        fit = GeometryFit(self, chosen, records, covariance, float(to_bend))
+        if fit.at_limit is not None:
+            warnings.warn(f"the dip reaches the end of its range, {fit.at_limit:.0f} deg: the data do not fix the "
+                          "geometry, or the noise model is wrong. Give the geometry, dip_bounds= or covariance=",
+                          RuntimeWarning, stacklevel=2)
+        fit.reference_ratio, fit.beside, fit.dip_scan, fit.alike_within = spared, beside, scan, float(needed)
         fit._solve(slip_edge_length, slip_depths, dict(solve_kwargs or {}))
         return fit
 
     def _scorer(self, mesh, covariance):
-        return _Scorer(self.obs, mesh, covariance, self.ramp, self.sides, self.ratios, self.components, self.shear)
+        return _Scorer(self.obs, mesh, covariance, self.ramp, self.sides, self.ratios, self.components, self.shear,
+                       self.others)
 
     def _noise(self, residual):
         """A noise model per track from `residual`: correlated where the samples can show it, else white."""
@@ -1089,9 +1206,14 @@ def _line(record, planar):
 
 
 def _noise_text(covariance):
-    return ", ".join(f"{name}: {np.sqrt(m.total_variance) * 1e3:.1f} mm, {m.range_m / 1e3:.1f} km"
-                     if m.sill > 0 else f"{name}: {np.sqrt(m.nugget) * 1e3:.1f} mm per pixel, uncorrelated"
-                     for name, m in covariance.items())
+    def text(m):
+        if m.sill > 0:
+            return f"{np.sqrt(m.total_variance) * 1e3:.1f} mm, {m.range_m / 1e3:.1f} km"
+        if m.stated:
+            return "each its own error" + (f" and {np.sqrt(m.nugget) * 1e3:.1f} mm" if m.nugget > 0 else "")
+        return f"{np.sqrt(m.nugget) * 1e3:.1f} mm per pixel, uncorrelated"
+
+    return ", ".join(f"{name}: {text(m)}" for name, m in covariance.items())
 
 
 class GeometryFit:
@@ -1101,15 +1223,22 @@ class GeometryFit:
         curved: Whether the data required the dip to vary.
         family: `"planar"` (one dip), `"listric"`, `"along-strike"` or `"both"`.
         dip_field: The `DipField`.
-        shift: The fault's constant sideways offset from the trace, metres (0 without `shift_sigma`).
+        shift: The fault's sideways offset from the trace, metres, its mean along strike (0 without `shift_sigma` or
+            `trace_sigma`).
+        trace_moved: With `trace_sigma`, how far the fault left the trace it was given, metres rms; else 0.
         gain: Natural-log evidence of the chosen fault over the best uniform dip.
         planar_dip, planar_dip_std: The best uniform dip and its standard deviation, degrees.
         candidates: One dict per fitted candidate: `family`, `tau_s`, `tau_d`, `log_evidence`, `curvature`
             (rms dip change over a down-dip width, degrees), `dip_min`, `dip_max`.
         covariance: The noise model used.
         mesh, inversion, model: The fitted fault, its `SlipInversion` and `SlipModel`.
+        at_limit: The end of the range of dips searched that the fault's dip reaches, degrees, else `None`: the
+            geometry is then not to be believed.
+        dip_scan: The log evidence at each uniform dip of the grid tried first, `{dip: value}`; `dips_alike` reads it.
         reference_ratio: With a `reference` source that ruled curvature out, its misfit over the flat fault's; else
             `None`.
+        beside: With `others`, what their slip adds at the samples on the chosen geometry: the slip here is solved for
+            from the data less this. Else `None`.
     """
 
     def __init__(self, problem, chosen, records, covariance, required_gain):
@@ -1135,10 +1264,15 @@ class GeometryFit:
         s = np.linspace(0.0, problem.shape.length, 101)
         offset = problem.sideways(s) @ self.offset if self.offset.size else np.zeros(s.size)
         self.shift = float(np.mean(offset))
+        self.trace_moved = float(np.sqrt(np.mean(offset ** 2))) if problem.leaves_trace else 0.0
         self.strike_change = 0.0                       # degrees, of the inferred trace's straight part
         if problem.tilt_sigma is not None:
             self.strike_change = float(-np.degrees(np.arctan(np.polyfit(s, offset, 1)[0])))
-        self.mesh = self.inversion = self.model = self.reference_ratio = None
+        self.mesh = self.inversion = self.model = self.reference_ratio = self.beside = None
+        self.dip_scan, self.alike_within = {}, required_gain
+        reached = zip(problem.dip_bounds, (chosen["dip_min"], chosen["dip_max"]))
+        ends = [end for end, dip in reached if abs(dip - end) < 0.5]
+        self.at_limit = float(ends[0]) if ends else None
 
     def _grid(self, s, depth):
         if s is None and depth is None:
@@ -1174,7 +1308,8 @@ class GeometryFit:
                 edge_length * shape.top_edge_length / shape.edge_length
         target = _FaultShape(problem.trace, problem.frame, depths, top_edge_length,
                              shape.edge_length if edge_length is None else edge_length, shape.trace_smoothing)
-        offsets = _Offsets(target.s, target.z, problem.s_knots, problem.depth_knots, problem.sideways(target.s),
+        offsets = _Offsets(target.s, target.z, problem.s_knots, problem.depth_knots,
+                           problem.sideways(target.s, target.z),
                            problem.pivot)
         return target.mesh(offsets(self.dip_field.values.ravel(), self.offset))
 
@@ -1199,6 +1334,8 @@ class GeometryFit:
         problem = self.problem
         mesh = self.mesh_at(edge_length=slip_edge_length, depths=slip_depths)
         obs, covariance = problem.obs, self.covariance
+        if self.beside is not None:
+            obs = Observations(obs.ds.assign(los=("obs", np.asarray(obs.ds["los"].values, dtype=float) - self.beside)))
         if isinstance(covariance, str):
             covariance = None
         elif covariance is not None:
@@ -1231,6 +1368,29 @@ class GeometryFit:
         self.mesh, self.inversion = mesh, inversion
         self.model = inversion.solve(**solve_kwargs)
 
+    @property
+    def dips_alike(self):
+        """The uniform dips of the grid that the data fit about as well as the best of them: those within
+        5 of its log evidence, or 3 per 100 samples if that is more. `[]` where one dip was tried."""
+        if len(self.dip_scan) < 2:
+            return []
+        highest = max(self.dip_scan.values())
+        return [dip for dip, value in self.dip_scan.items() if value >= highest - self.alike_within]
+
+    def dips_alike_text(self):
+        """`dips_alike` in words, `""` where the data settle the dip or ask for a bend."""
+        alike, tried = self.dips_alike, list(self.dip_scan)
+        if self.curved or len(alike) < 2:
+            return ""
+        runs = [[alike[0]]]
+        for dip in alike[1:]:
+            if tried.index(dip) == tried.index(runs[-1][-1]) + 1:
+                runs[-1].append(dip)
+            else:
+                runs.append([dip])
+        runs[0][0], runs[-1][-1] = min(runs[0][0], self.planar_dip), max(runs[-1][-1], self.planar_dip)
+        return " and ".join(f"{run[0]:.0f}" if len(run) == 1 else f"{run[0]:.0f} to {run[-1]:.0f}" for run in runs)
+
     def summary(self):
         """A short account of what was chosen and why."""
         def toward(dip):
@@ -1241,7 +1401,7 @@ class GeometryFit:
         spread = f"{self.planar_dip_std:.1f}" if self.planar_dip_std >= 0.05 else "under 0.1"
         if not self.curved:
             dip = self.planar_dip
-            lines = [f"Uniform dip {dip:.1f} +/- {spread} deg ({toward(dip)})."]
+            lines = [f"Uniform dip {dip:.1f} deg, +/- {spread} from the noise alone ({toward(dip)})."]
             if self.reference_ratio is None:
                 lines.append(f"A varying dip is not required: the best curved fault gains "
                              f"{max(self.best_curved_gain, 0.0):.1f} in log evidence, and {self.required_gain:.1f} "
@@ -1256,7 +1416,13 @@ class GeometryFit:
             lines = [f"Curved fault: the dip varies {what[self.family]}, {field.min():.1f} to {field.max():.1f} deg "
                      f"(rms change over a down-dip width {self.curvature:.1f} deg).",
                      f"It gains {self.gain:.1f} in log evidence over the best uniform dip "
-                     f"({self.planar_dip:.1f} +/- {spread} deg)."]
+                     f"({self.planar_dip:.1f} deg, +/- {spread} from the noise alone)."]
+        if self.at_limit is not None:
+            lines.append(f"The dip reaches the end of the range searched ({self.at_limit:.0f} deg): do not trust this "
+                         "geometry.")
+        if self.dips_alike_text():
+            lines.append(f"The data do not settle the dip: uniform dips of {self.dips_alike_text()} deg fit them about "
+                         "as well.")
         if self.problem.shift_sigma is not None:
             text = f"Sideways offset from the trace: {self.shift:.0f} m"
             if self.problem.tilt_sigma is not None:
@@ -1264,6 +1430,9 @@ class GeometryFit:
             if self.bend > 0.05:
                 text += f", bending {self.bend:.1f} deg over a down-dip width"
             lines.append(text + ".")
+        if self.problem.leaves_trace:
+            lines.append(f"The trace was taken as known to about {self.problem.trace_sigma:.0f} m; the fault lies "
+                         f"{self.trace_moved:.0f} m from it (rms).")
         if self.model is not None:
             parts = [f"variance reduction {self.model.variance_reduction:.1f}%"]
             if self.problem.shear:

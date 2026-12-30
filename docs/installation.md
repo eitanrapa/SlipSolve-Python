@@ -39,11 +39,13 @@ pip install -e .
 ## Dependencies
 
 The required dependencies are installed with the package: `numpy` (1.25 or later), `scipy`,
-`xarray` (2025.6.1 or later), `zarr` (3.1 or later; 2.18 on Python 3.10; a saved
-model is a zipped Zarr store), `h5py`, `rioxarray` (CRS handling and GMT `.grd`
-export), `pyproj` (map projections), `matplotlib` (figures, and some
-interpolation), `numba` (the compiled dislocation kernels) and `threadpoolctl`
-(see [Speed and cores](#speed-and-cores)). The package works on points and meshes
+`xarray` (2025.6.1 or later), `zarr` (2.18 or later; a saved model is a zipped Zarr
+store), `h5py`, `rioxarray` (CRS handling and GMT `.grd` export), `pyproj` (map
+projections), `matplotlib` (figures, and some interpolation), `numba` (the compiled
+dislocation kernels) and `threadpoolctl` (see [Speed and cores](#speed-and-cores)).
+On a Mac with an Intel processor pip leaves `numba` out, as there is no build of it
+for them: install it from conda-forge, or run several times slower without it. xarray
+2026.9 and later need zarr 3. The package works on points and meshes
 and is eager throughout: it does not use dask, and it does not need a SAR
 processing stack.
 

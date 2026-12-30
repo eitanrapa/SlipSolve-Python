@@ -136,9 +136,9 @@ prediction.
   check is refused with a warning and the problem is re-solved by one of the other
   two: `"lsq_linear_dense"` for up to 1000 parameters, `"lsq_linear"` above.
   `model.options["method"]` records what ran.
-- `"lsq_linear_dense"`: the stacked system as a dense matrix with exact inner
-  solves. Accurate, but its cost grows with rows times parameters squared, so it is
-  for small problems.
+- `"lsq_linear_dense"`: the stacked system as a dense matrix, by bounded-variable
+  least squares. It reaches the minimum however weak the smoothing, but each of its
+  steps grows with the parameters cubed, so it is for small problems.
 - `"lsq_linear"`: scipy's trust-region solver on the stacked system, applied as an
   operator, so the sparse smoothing rows are never densified. It can stop short of
   the minimum, by more as the smoothing weakens.

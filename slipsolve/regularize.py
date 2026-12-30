@@ -138,7 +138,18 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
     `neighbor_smoothing`, so one smoothing weight means the same on a coarse mesh
     as a fine one and in both parameterizations. The reference's spectral
     normalisation is left out, as it is there too (commented out).
+
+    The mesh keeps the operator: a cross-validation asks for it once a solve.
     """
+    kept = mesh.__dict__.setdefault("_laplacians", {})
+    if (form, mass) not in kept:
+        kept[form, mass] = _unit_laplacian(mesh, form, mass)
+    ratios = [ss_ratio, ds_ratio] + ([] if ts_ratio is None else [ts_ratio])
+    return sp.block_diag([ratio * kept[form, mass] for ratio in ratios], format="csr")
+
+
+def _unit_laplacian(mesh, form, mass):
+    """`laplace_beltrami`'s operator for one component of the slip."""
     nodes = mesh.nodes
     n = mesh.n_nodes
     rings = _one_rings(mesh.triangles, n)
@@ -182,9 +193,7 @@ def laplace_beltrami(mesh, ss_ratio=1.0, ds_ratio=1.0, form="curvature",
     if row_sum > 0:
         operator = operator * (2.0 / float(row_sum))
     _ = power  # the reference's edge-length prefactor, cancelled by the above
-
-    ratios = [ss_ratio, ds_ratio] + ([] if ts_ratio is None else [ts_ratio])
-    return sp.block_diag([ratio * operator for ratio in ratios], format="csr")
+    return operator
 
 
 def scale_smoothing(smooth, smoothing, n_rows=None):

@@ -12,7 +12,7 @@ from slipsolve import (FaultMesh, FaultTrace, HalfSpaceTDE, LocalFrame, LosGrid,
                        SlipModel, Topography, TopographyTDE, invert)
 from slipsolve._tde import _element_basis_many
 from slipsolve.basis import make_basis
-from slipsolve.geometry import _Triangles
+from slipsolve.geometry import GeometryInversion, _Triangles
 from slipsolve.inversion import assemble_design
 from slipsolve.sampling import cell_points
 from slipsolve.topography import _exact_fields, _point_fields
@@ -163,6 +163,56 @@ def test_the_rupture_follows_the_ground_and_stays_planar(rupture):
     assert dip == pytest.approx(60.0, abs=0.5)
 
 
+def _hill(x, y):
+    return 1500.0 * np.exp(-((x - 4e3) ** 2 + (y - 1e3) ** 2) / (2 * 4e3 ** 2))
+
+
+#: A surface mesh that is solved in a few seconds.
+COARSE = {"depth": 8e3, "datum": 0.0, "max_elements": 1600}
+
+
+def _smallest_angle(engine):
+    """The smallest angle (degrees) of the surface's triangles, in map view."""
+    p = engine.points[engine.triangles]
+    u, v = np.roll(p, -1, axis=1) - p, np.roll(p, 1, axis=1) - p
+    across = np.abs(u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0])
+    return np.degrees(np.arctan2(across, (u * v).sum(axis=-1))).min()
+
+
+def test_a_finely_digitised_trace_gives_what_its_line_does(rupture):
+    # a point every 70 m or so, some behind the one before, as in a line drawn along the step in a map
+    rng = np.random.default_rng(1)
+    y = np.linspace(-8e3, 8e3, 228)
+    y[1:-1] += rng.normal(0.0, 70.0, 226)
+    fine = FaultTrace(*FRAME.to_lonlat(3000.0 + rng.normal(0.0, 30.0, 228), y))
+    slip = _modes(rupture, -1.0, 0.5)
+    at = _points()
+    at = tuple(v[np.abs(at[0] - 3000.0) > 1e3] for v in at)
+    engines = [TopographyTDE(_hill, FRAME, trace, **COARSE) for trace in (_trace(3000.0, 8e3), fine)]
+    straight, digitised = (engine.forward(rupture, slip, *at) for engine in engines)
+    assert _smallest_angle(engines[1]) > 15.0
+    assert _rms(digitised, straight) < 0.01
+
+
+def test_two_faults_that_cross_add():
+    n = 60
+    lines = [(np.zeros(n), np.linspace(-9e3, 9e3, n)), (np.linspace(-4e3, 7e3, n), np.linspace(-2.7e3, 1.3e3, n))]
+    traces = [FaultTrace(*FRAME.to_lonlat(x, y)) for x, y in lines]
+    meshes = [FaultMesh.vertical(trace, FRAME, max_depth=8e3, edge_length=2e3) for trace in traces]
+    slips = [_modes(mesh, amount, 0.0) for mesh, amount in zip(meshes, (-1.0, 0.8))]
+    at = _points()
+    clear = np.min([trace.distance(*at, FRAME) for trace in traces], axis=0) > 1e3
+    at = tuple(v[clear] for v in at)
+    apart = sum(TopographyTDE(_hill, FRAME, trace, **COARSE).forward(mesh, slip, *at)
+                for trace, mesh, slip in zip(traces, meshes, slips))
+    members = [(mesh.nodes[mesh.triangles].mean(axis=1), k) for k, mesh in enumerate(meshes)]
+    engine = TopographyTDE(_hill, FRAME, traces, members=members, **COARSE)
+    together = engine.forward(FaultMesh.join(meshes), np.concatenate([slips[0][:meshes[0].n_elements],
+                              slips[1][:meshes[1].n_elements], np.zeros(sum(m.n_elements for m in meshes))]), *at)
+    assert _smallest_angle(engine) > 10.0
+    assert _rms(together, apart) < 0.006
+
+
 def test_a_source_above_the_ground_is_pushed_under_it(buried):
     cx, cy = buried.nodes[:, :2].mean(axis=0)
     valley = lambda x, y: -7e3 * np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * 3e3 ** 2))
@@ -234,6 +284,26 @@ def test_a_buried_source_at_the_datum_serves_the_geometry_search(buried):
     assert np.isfinite(engine.los_matrix(triangles, x, y, *look)).all()
 
 
+def test_a_fault_stays_on_a_doubtful_trace_the_ground_is_built_to(rupture):
+    """The boundary elements do not move with the fault; a bend is still held to what a doubtful trace asks."""
+    trace, look = _trace(3000.0, 8e3), LOOK / np.linalg.norm(LOOK)
+    x, y = _points(200)
+    los = HalfSpaceTDE().forward(rupture, _modes(rupture, -1.0, 0.0), x, y) @ look
+    obs = Observations.from_points(x, y, los, look, 0.005, frame=FRAME, epsg=None, name="gps")
+    engine = TopographyTDE(lambda x, y: np.zeros_like(x), FRAME, trace, depth=8e3, datum=0.0, max_elements=700)
+
+    def problem(engine):
+        return GeometryInversion(trace, obs, engine=engine, max_depth=8e3, edge_length=4e3, down_dip_levels=3,
+                                 trace_sigma=250.0)
+
+    assert problem(HalfSpaceTDE()).sideways(np.linspace(0.0, 16e3, 5)).shape[1] >= 2
+    held = problem(engine)
+    assert held.sideways(np.linspace(0.0, 16e3, 5)).shape[1] == 0
+    fit = held.fit(initial_dip=120.0, families=(), max_iter=2)
+    assert fit.trace_moved == 0.0 and fit.required_gain == 0.08 * obs.n
+    assert "taken as known" not in fit.summary()
+
+
 def test_invert_a_traced_rupture_under_a_hill(rupture):
     def hill(x, y):                                  # on the trace: most samples lie below the ground there
         return 800.0 * np.exp(-((x - 3000.0) ** 2 + y ** 2) / (2 * 4e3 ** 2))
@@ -241,7 +311,7 @@ def test_invert_a_traced_rupture_under_a_hill(rupture):
     trace = _trace(3000.0, 8e3)
     engine = TopographyTDE(hill, FRAME, trace, depth=8e3, datum=0.0, max_elements=1200)
     grids = _grids(engine, rupture)
-    result = invert(grids, trace, dem=hill, datum=0.0, topography_kwargs={"max_elements": 900}, edge_length=3e3,
+    result = invert(grids, trace, dem=hill, datum=0.0, topography_kwargs={"max_elements": 1600}, edge_length=3e3,
                     fit_kwargs={"families": ()})
     assert result.route == "given"
     assert result.model.variance_reduction > 97.0
@@ -274,7 +344,7 @@ def test_invert_points_supplied_under_a_hill():
     engine = TopographyTDE(hill, FRAME, footprint=mesh.nodes[:, :2], depth=7e3, datum=0.0, max_elements=1200)
     lon, lat = FRAME.to_lonlat(mesh.nodes[:, 0], mesh.nodes[:, 1])
     points = np.column_stack([lon, lat, -mesh.nodes[:, 2] / 1e3])
-    result = invert(_grids(engine, mesh), surfaces=points, dem=hill, topography_kwargs={"max_elements": 900},
+    result = invert(_grids(engine, mesh), surfaces=points, dem=hill, topography_kwargs={"max_elements": 1600},
                     edge_length=3e3, fit_kwargs={"families": ()})
     assert result.faults[0].how == "surface"
     assert result.model.variance_reduction > 97.0

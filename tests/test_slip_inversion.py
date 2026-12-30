@@ -433,6 +433,54 @@ def test_box_qp_escapes_a_cycling_active_set():
         assert qp.kkt < 1e-10
 
 
+def test_box_qp_moves_one_variable_at_a_time_when_nothing_else_settles(monkeypatch):
+    """Weak smoothing, and columns in unlike units: from wherever the other two ways stop, still the minimiser."""
+    from scipy.optimize import lsq_linear
+
+    import slipsolve.inversion as module
+
+    calls = []
+    last_resort = module._one_at_a_time
+    monkeypatch.setattr(module, "_NEWTON_STEPS", 2)
+    monkeypatch.setattr(module, "_one_at_a_time", lambda *a: calls.append(1) or last_resort(*a))
+    rng = np.random.default_rng(4)
+    while len(calls) < 6:
+        n = int(rng.integers(20, 40))
+        place = rng.uniform(0, n, 3 * n)
+        design = 1.0 / (1.0 + ((place[:, None] - np.arange(n)[None, :]) / (0.3 * n)) ** 2)
+        smooth = 1e-3 * np.diff(np.eye(n), 2, axis=0)
+        data = design @ (rng.normal(size=n) * 2.0) + rng.normal(size=3 * n) * 0.3
+        unit = 10.0 ** rng.uniform(-3, 3, n)
+        lo, hi = np.where(np.arange(n) == 3, -np.inf, 0.0) / unit, np.ones(n) / unit
+        hi[5] = lo[5]                                                # held throughout
+        stacked, rhs = np.vstack([design, smooth]) * unit, np.r_[data, np.zeros(n - 2)]
+        before = len(calls)
+        qp = module.box_qp(stacked.T @ stacked, stacked.T @ rhs, lo, hi, max_iter=2)
+        if len(calls) == before:
+            continue
+        assert qp.escaped and np.all(qp.x >= lo - 1e-12 / unit) and np.all(qp.x <= hi + 1e-12 / unit)
+        free = hi > lo
+        referee = lsq_linear((stacked / unit)[:, free], rhs, bounds=((lo * unit)[free], (hi * unit)[free]),
+                             method="bvls", tol=1e-15, max_iter=20000)
+        assert 0.5 * np.sum((stacked @ qp.x - rhs) ** 2) <= referee.cost * (1 + 1e-10)
+        assert qp.x[5] == lo[5]
+
+
+def test_box_qp_condition_number_is_that_of_the_problem_not_of_its_units():
+    """Slip in metres beside a ramp per kilometre: rescaling a variable changes neither the answer nor `rcond`."""
+    from slipsolve.inversion import box_qp
+
+    rng = np.random.default_rng(8)
+    a = rng.normal(size=(60, 12))
+    N, g = a.T @ a, a.T @ rng.normal(size=60)
+    lo, hi = np.full(12, -0.1), np.full(12, 0.1)
+    unit = 10.0 ** rng.uniform(-6, 6, 12)
+    plain = box_qp(N, g, lo, hi)
+    other = box_qp(N * np.outer(unit, unit), g * unit, lo / unit, hi / unit)
+    np.testing.assert_allclose(other.x * unit, plain.x, atol=1e-10)
+    assert other.rcond == pytest.approx(plain.rcond, rel=1e-6) and plain.rcond > 1e-3
+
+
 def test_box_qp_is_the_bounded_minimiser():
     """Against BVLS on the Cholesky factor, an independent exact method."""
     from scipy.linalg import cholesky
@@ -494,9 +542,8 @@ def test_active_set_agrees_with_lsq_linear(recovery, tmp_path):
 def test_a_refused_active_set_answer_falls_back_to_lsq_linear(point_recovery, monkeypatch):
     """A cycling or badly conditioned active set: the dense solve on small problems, `lsq_linear` on big ones.
 
-    Small (up to `EXACT_FALLBACK_MAX_PARAMS`): `"lsq_linear_dense"`, at the minimiser to
-    within its approach to the bounds (5e-7 m from BVLS here; a trust region nears a bound
-    asymptotically). Above it: the trust-region answer, bit for bit.
+    Small (up to `EXACT_FALLBACK_MAX_PARAMS`): `"lsq_linear_dense"`, at the minimiser. Above
+    it: the trust-region answer, bit for bit.
     """
     import slipsolve.inversion as module
 
@@ -512,7 +559,7 @@ def test_a_refused_active_set_answer_falls_back_to_lsq_linear(point_recovery, mo
         with pytest.warns(RuntimeWarning, match="refused .*cycled.*lsq_linear_dense"):
             model = inversion.solve(smoothing=0.3, polarity=(-1, 0, 0), method="active_set")
         assert model.options["method"] == "lsq_linear_dense" and model.converged
-        np.testing.assert_allclose(model.x, exact, atol=2e-6)
+        np.testing.assert_allclose(model.x, exact, atol=1e-9)
         patch.setattr(module, "EXACT_FALLBACK_MAX_PARAMS", 0)
         with pytest.warns(RuntimeWarning, match="refused .*cycled.*with lsq_linear instead"):
             model = inversion.solve(smoothing=0.3, polarity=(-1, 0, 0), method="active_set")
@@ -528,10 +575,27 @@ def test_a_refused_active_set_answer_falls_back_to_lsq_linear(point_recovery, mo
     # Asked for by name, the dense solve is the minimiser too.
     model = inversion.solve(smoothing=0.3, polarity=(-1, 0, 0), method="lsq_linear_dense")
     assert model.options["method"] == "lsq_linear_dense"
-    np.testing.assert_allclose(model.x, exact, atol=2e-6)
+    np.testing.assert_allclose(model.x, exact, atol=1e-9)
 
     with pytest.raises(ValueError, match="method must be one of"):
         inversion.solve(smoothing=0.3, method="lbfgs")
+
+
+def test_the_dense_solve_stands_weak_smoothing_and_unlike_units(point_recovery):
+    """Columns that differ by a factor of a million and next to no smoothing: at the minimum, and in few steps."""
+    import copy
+
+    _, _, _, fixture = point_recovery
+    inversion = copy.copy(fixture)
+    scale = 10.0 ** np.random.default_rng(6).uniform(-6, 0, fixture.g.shape[1])
+    inversion.g, inversion._normal_cache = fixture.g * scale, None
+    model = inversion.solve(smoothing=1e-9, polarity=(-1, 0, 0), method="lsq_linear_dense")
+    assert model.converged and model.result.nit < 5 * model.x.size
+    # no slip that the limits allow leaves less of the data: the gradient points out of the box everywhere
+    a, b, lo, hi = _stacked(inversion, 1e-9)
+    gradient = (a.T @ (a @ model.x - b)) / np.linalg.norm(a, axis=0)
+    limit = 1e-8 * np.abs(a.T @ b / np.linalg.norm(a, axis=0)).max()
+    assert np.all(gradient[model.x > lo] < limit) and np.all(gradient[model.x < hi] > -limit)
 
 
 def test_the_data_block_is_kept_and_follows_the_data(recovery):

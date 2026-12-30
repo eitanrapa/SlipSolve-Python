@@ -4,10 +4,11 @@ import numpy as np
 import pytest
 
 import slip_synthetic as ss
-from slipsolve import FaultMesh, FaultSurface, FaultTrace, Observations
-from slipsolve.discontinuity import find_trace, refine_trace
+from slipsolve import CovarianceModel, FaultMesh, FaultSurface, FaultTrace, HalfSpaceTDE, Observations
+from slipsolve.discontinuity import find_trace, find_traces, refine_trace
 from slipsolve._tde import tde_disp_hs_unit_many
 from slipsolve.geometry import DipField, GeometryInversion, _FaultShape, _in_band, _Offsets, _SIDES, _snap_elements
+from slipsolve.rectangle import default_ramp
 from slipsolve.trace import _arc_length
 
 FRAME = FaultTrace.from_lonlat([-68.6, -68.2], [10.5, 10.5]).local_frame()
@@ -101,11 +102,56 @@ def test_refine_trace_sees_nothing_in_noise():
     assert found.fraction_detected < 0.05
 
 
+def _gentle_normal_fault(top=0.0, dip=36.0, spacing=250.0, noise=0.004, seed=0):
+    """Two tracks over a gently dipping normal fault that slips most 2.4 km below its top, with nothing seen within
+    300 m of its trace, and that trace."""
+    trace = _trace([-14e3, 14e3], [0.0, 0.0])
+    mesh = FaultMesh.curved(trace, FRAME, uniform_dip=dip, top_depth=top, max_depth=top + 6e3, edge_length=1e3)
+    s, z = mesh.element_params.T
+    depth = -z - top
+    along = np.sqrt(np.clip(1.0 - ((s - 14e3) / 14e3) ** 2, 0.0, 1.0))
+    slip = 1.6 * along * np.clip(1.0 - ((depth - 2.4e3) / 3.7e3) ** 2, 0.0, 1.0)
+    x, y = ss._grid(FRAME, EPSG, 22e3, 12e3, spacing)
+    xx, yy = np.meshgrid(x, y)
+    fx, fy = FRAME.from_epsg(xx.ravel(), yy.ravel(), EPSG)
+    enu = HalfSpaceTDE().forward(mesh, np.concatenate([0.0 * slip, -slip]), fx, fy)
+    rng = np.random.default_rng(seed)
+    out = {}
+    for name, look in {"asc": (-0.61, -0.12, 0.78), "desc": (0.60, -0.12, 0.79)}.items():
+        los = (enu @ look).reshape(xx.shape) + rng.normal(0.0, noise, xx.shape)
+        los[trace.distance(fx, fy, FRAME).reshape(xx.shape) < 300.0] = np.nan
+        out[name] = ss._stack(los, x, y, look, EPSG, name)
+    return out, trace
+
+
+def test_a_gently_dipping_rupture_is_seen_though_the_ground_beside_it_curves():
+    found = refine_trace(*_gentle_normal_fault(), FRAME)
+    assert found.fraction_detected > 0.9
+    assert found.seam is None
+    hidden = refine_trace(*_gentle_normal_fault(top=1500.0), FRAME)
+    assert hidden.fraction_detected < 0.1
+
+
 def test_find_trace_draws_the_trace_from_the_data():
     true = _bent()
     found = find_trace(_step_rasters(true), FRAME)
     assert _rms_to(found.trace, true) < 150.0
     assert _rms_to(true, found.trace) < 250.0       # ... and most of its length
+
+
+@pytest.mark.parametrize("seed", [2, 3])
+def test_a_drawn_trace_does_not_zigzag_from_pixel_to_pixel(seed):
+    true = _bent()
+    found = find_traces(_step_rasters(true, spacing=250.0, noise=0.03, seed=seed), FRAME, most=1)[0]     # 500 m pixels
+    assert _rms_to(found.trace, true) < 75.0
+
+
+def test_points_of_a_refined_trace_lie_apart():
+    """The stations' points and the trace's own, a hair from one another, would fold the line where it is moved."""
+    x = np.linspace(-20e3, 20e3, 81)
+    found = refine_trace(_step_rasters(_trace(x, 0.0 * x)), _trace(x * (1.0 - 1e-6), 200.0 + 0.0 * x), FRAME)
+    x, y = found.trace.to_local(FRAME)
+    assert np.hypot(np.diff(x), np.diff(y)).min() > 90.0
 
 
 # -- the dip field and the mesh --------------------------------------------------------------------------------------
@@ -190,6 +236,7 @@ def test_listric_fault_is_found_when_the_data_require_it():
     trace, obs = _problem(lambda z: 80.0 - 40.0 * z / 12e3)
     fit = _fit(trace, obs)
     assert fit.curved and fit.family == "listric"
+    assert "do not settle the dip" not in fit.summary()            # that is about uniform dips, which a bend beats
     assert fit.gain > fit.required_gain
     shallow, deep = fit.dip(s=15e3, depth=2e3), fit.dip(s=15e3, depth=9e3)
     assert shallow - deep > 12.0                    # truth: 73 and 50 degrees
@@ -198,6 +245,104 @@ def test_listric_fault_is_found_when_the_data_require_it():
     mesh = fit.mesh_at(edge_length=3e3)
     top = mesh.nodes[np.isclose(mesh.nodes[:, 2], 0.0)]
     assert trace.distance(top[:, 0], top[:, 1], FRAME).max() < 1e-6
+
+
+def test_a_trace_a_little_off_is_put_right_and_does_not_bend_the_fault():
+    """A flat fault below a trace that is off by up to 300 m, now to one side and now to the other, as one drawn along a
+    step in the data is."""
+    trace, obs = _problem(lambda z: np.full_like(z, 65.0))
+    x, y = trace.resample(1e3, FRAME).to_local(FRAME)
+    drawn = _trace(x, y + 300.0 * np.sin(2.0 * np.pi * np.linspace(0.0, 1.0, x.size)))
+
+    def fit(**kwargs):
+        problem = GeometryInversion(drawn, obs, max_depth=12e3, edge_length=5e3, down_dip_levels=4, knots=(4, 3),
+                                    **kwargs)
+        return problem.fit(families=("both",), taus=(10.0,))
+
+    def off(fit):
+        top = fit.mesh.nodes[np.isclose(fit.mesh.nodes[:, 2], 0.0)]
+        return float(np.sqrt(np.mean(trace.distance(top[:, 0], top[:, 1], FRAME) ** 2)))
+
+    held, free = fit(), fit(trace_sigma=250.0)
+    assert held.trace_moved == 0.0 and 100.0 < free.trace_moved < 400.0
+    assert off(free) < 0.6 * off(held)                                              # it finds the true trace
+    assert not free.curved and free.best_curved_gain < held.best_curved_gain
+    assert held.required_gain == max(5.0, 0.03 * obs.n) and free.required_gain == max(5.0, 0.08 * obs.n)
+    assert free.alike_within == held.alike_within == held.required_gain             # what counts as alike is the same
+    assert abs(free.planar_dip - 65.0) < 2.0
+    assert "The trace was taken as known to about 250 m" in free.summary()
+    with pytest.raises(ValueError, match="not both"):
+        fit(trace_sigma=250.0, shift_sigma=500.0)
+
+
+def test_a_dip_the_data_do_not_settle_is_said_to_be_open():
+    """Under noise three times the signal most dips fit alike."""
+    trace, obs = _problem(lambda z: np.full_like(z, 65.0))
+    fit = _fit(trace, obs)
+    assert fit.dips_alike == [60.0] and fit.at_limit is None                       # the grid is 15 degrees apart
+    assert "settle" not in fit.summary()
+
+    los = obs.ds["los"].values
+    noise = np.random.default_rng(1).normal(0.0, 3.0 * los.std(), los.size)
+    noisy = Observations(obs.ds.assign(los=("obs", los + noise)))
+    fit = _fit(trace, noisy)
+    assert len(fit.dips_alike) > 4 and {60.0, 90.0} <= set(fit.dips_alike)
+    assert "do not settle the dip" in fit.summary()
+
+
+def test_a_kept_dip_gives_way_only_to_a_much_better_one():
+    trace, obs = _problem(lambda z: np.full_like(z, 65.0))
+    problem = GeometryInversion(trace, obs, max_depth=12e3, edge_length=5e3, down_dip_levels=4)
+    flat = problem.shape.mesh(problem.offsets(np.full(problem.s_knots.size * problem.depth_knots.size, 60.0)))
+    problem._prepare()
+    scorer = problem._scorer(flat, None)
+    problem._maximise = lambda candidate, phi, lin, scorer: (phi, lin)             # where it starts from is the test
+    for keep, start in ((None, 0.0), 60.0), ((75.0, 10.0), 60.0), ((75.0, 1e4), 75.0):
+        _, phi, _, scan = problem._planar([60.0, 75.0, 150.0], scorer, False, {}, keep)
+        assert phi[0] == pytest.approx(start)
+        assert scan[60.0] > scan[75.0] + 10.0 > scan[150.0]
+
+
+def test_a_dip_at_the_end_of_its_range_is_warned_of():
+    trace, obs = _problem(lambda z: np.full_like(z, 55.0))
+    problem = GeometryInversion(trace, obs, max_depth=12e3, edge_length=5e3, down_dip_levels=4,
+                                dip_bounds=(75.0, 105.0))
+    with pytest.warns(RuntimeWarning, match="end of its range"):
+        fit = problem.fit(families=())
+    assert fit.at_limit == 75.0 and "do not trust this geometry" in fit.summary()
+
+
+def test_a_first_noise_model_replaces_independent_noise():
+    trace, obs = _problem(lambda z: np.full_like(z, 65.0))
+    noise = {name: CovarianceModel(sill=0.01 ** 2, range_m=10e3, nugget=1e-5) for name in ("asc", "desc")}
+    problem = GeometryInversion(trace, obs, max_depth=12e3, edge_length=5e3, down_dip_levels=4, first_noise=noise)
+    fit = problem.fit(families=())
+    assert abs(fit.planar_dip - 65.0) < 2.0
+    assert fit.covariance is not noise                          # only what to start from: the residuals give the noise
+
+
+def test_the_slip_on_other_faults_is_free_beside_this_one():
+    """Two parallel faults seen together: alone, the first one's dip makes up for the second."""
+    from slipsolve.joint import _Source, beside
+
+    trace, first = _problem(lambda z: np.full_like(z, 65.0))
+    x, y = trace.to_local(FRAME)
+    mesh = FaultMesh.curved(_trace(x + 3e3, y - 14e3), FRAME, uniform_dip=90, max_depth=10e3, edge_length=3e3)
+    slip = ss.tapered_slip(mesh, peak=2.0, along_centre=0.5, along_width=20e3, locking_depth=9e3, rake=0.0)
+    d = first.ds
+    enu = HalfSpaceTDE().forward(mesh, slip, d["x"].values, d["y"].values)
+    look = np.column_stack([d[f"look_{c}"].values for c in "enu"])
+    both = Observations(d.assign(los=("obs", d["los"].values + np.einsum("ij,ij->i", enu, look))))
+    other = _Source("given", "other", "shear")
+    other.mesh, other.used = mesh, "shear"
+    alone = _fit(trace, both)
+    problem = GeometryInversion(trace, both, max_depth=12e3, edge_length=5e3, down_dip_levels=4,
+                                others=beside([other], both, None, default_ramp(both)))
+    fit = problem.fit(families=())
+    assert abs(fit.planar_dip - 65.0) < 3.0 and abs(alone.planar_dip - 65.0) > 8.0
+    assert fit.beside.shape == (both.n,) and np.abs(fit.beside).max() > 0.1
+    with pytest.raises(ValueError, match="others"):
+        GeometryInversion(trace, both, others=(np.zeros((3, 2)), np.eye(2)))
 
 
 def test_dip_of_an_opening_only_dike():

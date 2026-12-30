@@ -43,8 +43,8 @@ model = inversion.solve(smoothing=0.3, opening=(-2, 2))
 
 ## Which parts take it
 
-`HalfSpaceTDE` and `LayeredTDE` compute opening. The wrappers around them (curvature, rigidity
-contrast, 3-D heterogeneity, the elevation shift) do not, and `tensile=True` refuses them.
+`HalfSpaceTDE`, `LayeredTDE` and `TopographyTDE` compute opening. The wrappers around them (curvature,
+rigidity contrast, 3-D heterogeneity, the elevation shift) do not, and `tensile=True` refuses them.
 `DipSweep`, the production recipe and the time-dependent modes solve shear only.
 
 The geometry of a dike is found the same way as a fault's, with

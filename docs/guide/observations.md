@@ -225,8 +225,9 @@ Each row measures the displacement along its own unit vector, so a three-compone
 station is three rows with looks \((1, 0, 0)\), \((0, 1, 0)\) and \((0, 0, 1)\). The
 weight is \(1/\sigma\). Coordinates are lon/lat by default, any EPSG code with
 `epsg=`, or local metres with `epsg=None`. With `normalize="none"` the InSAR rows
-keep weight 1, so either weight them by their noise as well (a covariance model, or
-`weights=`) or expect the GNSS to count for little.
+keep weight 1, against several hundred for a GNSS row (\(\sigma\) is in metres), so
+weight them by their noise as well (a covariance model, or `weights=`): otherwise
+the GNSS decides nearly everything.
 
 ## Noise
 

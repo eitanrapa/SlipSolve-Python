@@ -73,7 +73,7 @@ vectors point from the ground to the sensor; see the
 [getting-started page](https://eitanrapa.github.io/SlipSolve-Python/getting-started/)
 has a complete synthetic example that runs as it is.
 
-With nothing but the data, `invert` finds the fault or dike: along the displacement discontinuity,
+With nothing but the data, `invert` (experimental) finds the fault or dike: along the displacement discontinuity,
 or, if there is none, as the best buried rectangle of a Bayesian inversion, which then serves as the
 prior for distributed slip and/or opening on a fault curved only if the data require it
 ([guide](https://eitanrapa.github.io/SlipSolve-Python/guide/automatic/)):

@@ -37,11 +37,12 @@ import warnings
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .discontinuity import _stacks, find_trace, refine_trace
+from .covariance import CovarianceModel
+from .discontinuity import _stacks, refine_trace
 from .frame import LocalFrame
 from .geometry import GeometryInversion
 from .inversion import SlipInversion
-from .rectangle import RectangleInversion, default_ramp, toward
+from .rectangle import FIRST_NOISE, RectangleInversion, default_ramp, toward
 from .regularize import ramp_columns
 from .sampling import Observations, _frame_for, _pixel_metres, _to_frame, stack_epsg
 from .supplied import read_surfaces
@@ -53,6 +54,15 @@ from .trace import FaultTrace, TraceSet, _arc_length
 STEP_STATIONS = 4
 STEP_FRACTION = 0.3
 STEP_SENSE = 0.8
+
+#: You are warned if the distributed fit leaves this many times what one rectangle does.
+WORSE = 1.25
+
+#: A rectangle whose top is no deeper than this (metres) is not called buried.
+SHALLOW = 500.0
+
+#: How well (metres, one standard deviation) the place of a line drawn in the data is taken to be known.
+TRACE_SIGMA = 250.0
 
 #: The mesh of the distributed fit: `(depth levels, edge length factor)`, coarsest first, and the most elements.
 MESHES = ((7, 1.0), (9, 0.75), (11, 0.55))
@@ -72,6 +82,20 @@ def is_discontinuity(found):
         if jump.size >= STEP_STATIONS and max(np.mean(jump > 0), np.mean(jump < 0)) >= STEP_SENSE:
             return True
     return False
+
+
+def _said_of_seams(seams):
+    """What to say of the lines in `seams`, taken for errors of a product and not for faults, or `""`."""
+    if not seams:
+        return ""
+    line, name = seams[0], seams[0].seam
+    jump = 100.0 * abs(float(np.nanmedian(line.step[name][line.detected])))
+    lon, lat = (float(np.median(v)) for v in (line.trace.lon, line.trace.lat))
+    more = "" if len(seams) == 1 else f", the first of {len(seams)} such lines"
+    return (f"{name} has a step of {jump:.1f} cm along a line near longitude {lon:.3f}, latitude {lat:.3f}{more}. It "
+            "is the same all along, and no other product shows it: that is how an error of the unwrapping looks, so "
+            "it was not taken for a fault. Correct the product, or leave that part of it out. If it is a fault, give "
+            "its trace.")
 
 
 def _scene(stack, frame):
@@ -113,8 +137,8 @@ def _sample(stacks, frame, trace, settings, exclude, points, verbose):
         if settings["rms_min"] or 300 <= n <= 4000:
             break
         scale *= 1.5 if n > 4000 else 0.6
-    if points is not None:
-        parts.append(points)
+    if points is not None:                      # the maps' samples have weight 1: as much as a station known to 5 mm
+        parts.append(Observations(points.ds.assign(weight=points.ds["weight"] * FIRST_NOISE)))
     obs = Observations.concat(parts, normalize="none")
     if verbose:
         print(f"{obs.n} samples: " + ", ".join(f"{p.tracks[0]} {p.n}" for p in parts), flush=True)
@@ -210,8 +234,8 @@ def _mesh_for(trace, obs, options, dip, solve_kwargs, target, verbose):
     limits = {k: v for k, v in solve_kwargs.items() if k in ("strike", "dip", "opening", "polarity")}
     for levels, factor in MESHES:
         trial = dict(options, down_dip_levels=levels, edge_length=max(options["edge_length"] * factor, 500.0))
-        problem = GeometryInversion(trace, obs, **{k: v for k, v in trial.items() if k != "reference"})
-        mesh = problem.shape.mesh(problem.offsets(np.full(problem.s_knots.size * problem.depth_knots.size, dip)))
+        problem = GeometryInversion(trace, obs, **{k: v for k, v in trial.items() if k not in ("reference", "others")})
+        mesh = _flat_mesh(problem, dip)
         if chosen is not None and mesh.n_elements > MAX_ELEMENTS:
             break
         inversion = SlipInversion(mesh, obs, engine=problem.engine, ramp=problem.ramp, basis="node",
@@ -229,22 +253,50 @@ def _mesh_for(trace, obs, options, dip, solve_kwargs, target, verbose):
     return chosen
 
 
+def _flat_mesh(problem, dip):
+    """The mesh of a `GeometryInversion`'s fault at the uniform `dip`, or at the nearest one toward vertical at which a
+    trace with bends does not make it fold."""
+    for share in np.linspace(0.0, 1.0, 10):
+        try:
+            return problem.shape.mesh(problem.offsets(np.full(problem.s_knots.size * problem.depth_knots.size,
+                                                              dip + share * (90.0 - dip))))
+        except ValueError:
+            if share == 1.0:
+                raise
+
+
+def _as_covariance(noise):
+    """`RectangleFit.noise` as the evidence takes it: its stations' standard deviations as variances."""
+    return {name: m if isinstance(m, CovarianceModel) else np.asarray(m, dtype=float) ** 2 for name, m in noise.items()}
+
+
 def _distributed(route, trace, obs, rectangle, ramps, frame, *, margin, max_depth, edge_length, geometry_kwargs,
                  solve_kwargs, fit_kwargs, ground, datum, topography_kwargs, workers, verbose, ask_again=False,
-                 given=None):
+                 given=None, drawn=False, others=(), beside=None, background=None, first_dip=None, first_noise=None):
     """The distributed fit that starts from `rectangle`: `(trace, geometry, engine, kind)`.
 
     For a buried source (`route="rectangle"`) the trace returned is the rectangle's up-dip projection. With `given`
     (the trace as it was before `trace` was moved onto the step in the data) the fault is built on whichever of the
     two the data fit better, and that one is returned. `solve_kwargs` gains the limits that keep each major
-    component's sense. With `ask_again` (you left the kind open), a traced fault whose rectangle wants both slip and
+    component's sense. A trace that comes from the data, `drawn` there or moved onto a step, may be a little off
+    (`TRACE_SIGMA`). With `ask_again` (you left the kind open), a traced fault whose rectangle wants both slip and
     opening is asked once more on a mesh that follows the trace: a fault that is not a plane can need some opening
-    only in a rectangle."""
+    only in a rectangle.
+
+    With `others`, sources of `slipsolve.joint` that stay where they are, `obs` is all the data, and wherever
+    geometries are compared the others' slip is free beside this fault's (`beside`: its design and prior).
+    `background` is what they were last found to add, for the steps that need this fault's part alone. `first_dip`
+    and `first_noise` replace the rectangle's dip and noise as what to start from."""
     best, kind = rectangle.best, rectangle.source
     height = (best["bottom"] - best["top"])
     predicted = rectangle.predict(obs)
+    own = obs                                                     # this fault's part of the data
+    if background is not None:
+        own = Observations(obs.ds.assign(los=("obs", np.asarray(obs.ds["los"].values, dtype=float) - background)))
     options = dict(tensile=kind != "shear", shear=kind != "opening", ramp=ramps, covariance="auto",
-                   reference=predicted)
+                   reference=predicted if background is None else predicted + background, others=beside,
+                   first_noise=_as_covariance(rectangle.noise) if first_noise is None else first_noise)
+    alone = ("reference", "others")                               # what only the search itself takes
     if route == "rectangle":
         # the best rectangle and its margin, and no less than the depths its posterior still allows
         top = min(best["top"] - 0.5 * margin * height, float(rectangle.quantile("top", 0.05)))
@@ -269,7 +321,7 @@ def _distributed(route, trace, obs, rectangle, ramps, frame, *, margin, max_dept
 
     x, y = trace.to_local(frame)                              # the rectangle's dip, in the sense of this trace
     along = (x[-1] - x[0]) * np.sin(np.radians(best["strike"])) + (y[-1] - y[0]) * np.cos(np.radians(best["strike"]))
-    dip = float(best["dip"] if along >= 0 else 180.0 - best["dip"])
+    dip = float(best["dip"] if along >= 0 else 180.0 - best["dip"]) if first_dip is None else float(first_dip)
 
     # Which trace and how deep are judged on flat ground, before any boundary elements are built to the answers. A
     # flat free surface cannot be lowered past the fault's top, so with a DEM a sample below the level of the top is
@@ -283,14 +335,22 @@ def _distributed(route, trace, obs, rectangle, ramps, frame, *, margin, max_dept
         from .joint import trace_by_fit
 
         if trace_by_fit([given, trace], flat, ramps, frame, dip=dip, top=options.get("top_depth", 0.0),
-                        bottom=options["max_depth"], kind=kind, engine=options.get("engine"), verbose=verbose)[0] == 0:
+                        bottom=options["max_depth"], kind=kind, engine=options.get("engine"), verbose=verbose,
+                        others=others, noise=first_noise)[0] == 0:
             trace = given
+
+    # A line drawn in the data is good to a few hundred metres, and a flat fault bends to make up for that unless it may
+    # move with it, or must gain more by bending
+    drawn = drawn or route == "step" or (given is not None and trace is not given)
+    if drawn and not {"trace_sigma", "shift_sigma"} & set(geometry_kwargs or {}):
+        options["trace_sigma"] = TRACE_SIGMA
 
     if route != "rectangle" and max_depth is None and not {"max_depth", "depths"} & set(geometry_kwargs or {}):
         from .joint import depth_on_trace
 
-        depth = depth_on_trace(trace, flat, ramps, frame, dip=dip, top=options.get("top_depth", 0.0),
-                               bottom=options["max_depth"], kind=kind, engine=options.get("engine"), verbose=verbose)
+        depth, dip = depth_on_trace(trace, flat, ramps, frame, dip=dip, top=options.get("top_depth", 0.0),
+                                    bottom=options["max_depth"], kind=kind, engine=options.get("engine"),
+                                    verbose=verbose, others=others, noise=first_noise, seek=first_dip is None)
         if depth > options["max_depth"]:
             options["max_depth"] = depth
             if edge_length is None and "edge_length" not in (geometry_kwargs or {}):
@@ -301,7 +361,7 @@ def _distributed(route, trace, obs, rectangle, ramps, frame, *, margin, max_dept
         ruptures = route != "rectangle" and options.get("top_depth", 0.0) == 0.0
         outline = None
         if not ruptures:
-            outline = GeometryInversion(trace, obs, **{k: v for k, v in options.items() if k != "reference"})
+            outline = GeometryInversion(trace, obs, **{k: v for k, v in options.items() if k not in alone})
             flat = np.full(outline.s_knots.size * outline.depth_knots.size, dip)
             outline = outline.shape.mesh(outline.offsets(flat)).nodes[:, :2]
             if route == "rectangle":
@@ -322,14 +382,14 @@ def _distributed(route, trace, obs, rectangle, ramps, frame, *, margin, max_dept
 
         kind = kind_on_trace(trace, obs, ramps, frame, dip=dip, top=options.get("top_depth", 0.0),
                              bottom=options["max_depth"], edge_length=options["edge_length"],
-                             engine=options.get("engine"), verbose=verbose)
+                             engine=options.get("engine"), verbose=verbose, others=others, noise=first_noise)
         options.update(tensile=kind != "shear", shear=kind != "opening")
 
     sense = _sense(rectangle, trace, frame)
     for name, value in _limits(kind, *sense).items():
         solve_kwargs.setdefault(name, value)
     if edge_length is None and not {"down_dip_levels", "depths", "edge_length"} & set(geometry_kwargs or {}):
-        options = _mesh_for(trace, obs, options, dip, solve_kwargs, _rms(np.asarray(obs.ds["los"].values) - predicted,
+        options = _mesh_for(trace, own, options, dip, solve_kwargs, _rms(np.asarray(own.ds["los"].values) - predicted,
                                                                          obs, ramps), verbose)
     if workers is not None and engine is None:           # a topography engine is shared by threads, not copied
         options.setdefault("workers", workers)
@@ -338,8 +398,10 @@ def _distributed(route, trace, obs, rectangle, ramps, frame, *, margin, max_dept
               f"{options['edge_length'] / 1e3:.1f} km", flush=True)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*correlation length.*")
-        geometry = GeometryInversion(trace, obs, **options).fit(solve_kwargs=solve_kwargs, verbose=verbose,
-                                                                **dict(fit_kwargs or {}))
+        kwargs = dict(fit_kwargs or {})
+        if others and first_dip is not None and "initial_dip" not in kwargs:
+            kwargs.setdefault("keep_dip", dip)
+        geometry = GeometryInversion(trace, obs, **options).fit(solve_kwargs=solve_kwargs, verbose=verbose, **kwargs)
     return trace, geometry, engine, kind
 
 
@@ -358,6 +420,11 @@ class AutoResult:
         model, mesh: Its `SlipModel` and fault mesh.
         observations: The samples that were inverted.
         topography: The `TopographyTDE` with a DEM, or `None`. Depths are then below its `datum`.
+        rms, rectangle_rms: What the distributed fit and the rectangle leave at the samples, m.
+        another: The `TraceFit` of a step in the rasters along another line, or in what the fault leaves of them, where
+            it asks for another fault, or `None`. Looked for if you gave no `n_sources`.
+        seams: The `TraceFit` of each step that was taken for an error of one product and not for a fault
+            (`TraceFit.seam`).
     """
 
     def __init__(self, route, source, trace, trace_fit, rectangle, geometry, observations, beyond=0.0,
@@ -366,6 +433,8 @@ class AutoResult:
         self.beyond = beyond
         self.rectangle, self.geometry, self.observations = rectangle, geometry, observations
         self.topography, self.heights = topography, heights
+        self.another = self.rms = self.rectangle_rms = None
+        self.seams = []
 
     @property
     def model(self):
@@ -375,11 +444,23 @@ class AutoResult:
     def mesh(self):
         return self.geometry.mesh
 
+    def _worse(self):
+        """What to say where one rectangle fits better than the distributed fit, else `""`."""
+        if self.rms is None or self.rms <= WORSE * self.rectangle_rms:
+            return ""
+        return (f"The distributed fit leaves {1e3 * self.rms:.1f} mm rms where one rectangle leaves "
+                f"{1e3 * self.rectangle_rms:.1f}: the fault is not where the source is, or there is more than one "
+                "source (`n_sources=2`).")
+
     def summary(self):
         """A short account of the route taken and the fault found."""
         what = {"shear": "slip", "opening": "opening", "mixed": "slip and opening"}[self.source]
         if self.route == "rectangle":
-            lines = ["No trace was given and the data show no displacement discontinuity: the source is buried.",
+            seen = "displacement discontinuity" + (" that looks like a fault's" if self.seams else "")
+            lines = [f"No trace was given and the data show no {seen}: the source is buried."
+                     if self.rectangle.best["top"] > SHALLOW else
+                     f"No trace was given and no {seen} could be followed through the data, but the source reaches the "
+                     "surface or nearly so: give its trace if you know it.",
                      self.rectangle.summary(),
                      "Distributed fit, starting from that rectangle:"]
         elif self.route == "step":
@@ -409,6 +490,18 @@ class AutoResult:
                          f"{self.heights[1]:.0f} m elevation). Depths are below {self.topography.datum:.0f} m "
                          "elevation.")
         lines.append(f"Solved for {what}.")
+        if self._worse():
+            lines.append("WARNING. " + self._worse())
+        if self.another is not None:
+            jump = {name: np.nanmedian(j[self.another.detected]) for name, j in self.another.step.items()
+                    if np.isfinite(j[self.another.detected]).any()}
+            name = max(jump, key=lambda k: abs(jump[k]))
+            lon, lat = (float(np.median(v)) for v in (self.another.trace.lon, self.another.trace.lat))
+            lines.append(f"There is a step along another line too, {100 * abs(jump[name]):.0f} cm in {name}, near "
+                         f"longitude {lon:.3f}, latitude {lat:.3f}: there may be another fault. `n_sources=2` looks "
+                         "for it, or give its trace.")
+        if self.seams:
+            lines.append("WARNING. " + _said_of_seams(self.seams))
         return "\n".join(lines)
 
     def __repr__(self):
@@ -421,6 +514,8 @@ def invert(grids, trace=None, *, surfaces=None, n_sources=None, frame=None, poin
            verbose=False, dem=None, datum=None, topography_kwargs=None):
     """Fit faults or dikes to the data: of given geometry, on given traces, or found in the data.
 
+    Experimental: check the trace and the dip it finds before you use the slip.
+
     Args:
         grids: A raster product (`slipsolve.readers`: InSAR line of sight, pixel offsets), a list of them, or
             `{name: product}`, at full resolution.
@@ -429,8 +524,9 @@ def invert(grids, trace=None, *, surfaces=None, n_sources=None, frame=None, poin
             an `(n, 3)` array of longitude, latitude and depth in km, or a list of these (`read_surfaces`). Their
             geometry is not searched for: each is meshed, finely where the data resolve detail, and solved linearly.
         n_sources: The number of faults and dikes, counting those given by `trace` and `surfaces`. The others are
-            found in the data one after another, each in what the ones before it leave unexplained. By default 1, or
-            just those given.
+            found in the data: first those that break the surface, by the steps along them, then one after another in
+            what the ones before leave unexplained. By default 1, or just those given. Asked for nothing, a step that
+            asks for another fault is reported (`AutoResult.another`), but not fitted.
         frame: The local frame; by default that of `points`, of `trace`, of the surfaces, or of the first product.
         points: Station data as `Observations.from_points` gives them, to fit together with the rasters.
         source: `"shear"`, `"opening"` (a dike or sill), `"mixed"`, or `"auto"` to let the data say; for several, a
@@ -516,7 +612,7 @@ def invert(grids, trace=None, *, surfaces=None, n_sources=None, frame=None, poin
     solve_kwargs, geometry_kwargs = dict(solve_kwargs or {}), dict(geometry_kwargs or {})
 
     # -- the trace -----------------------------------------------------------------------------------------------------
-    route, trace_fit, given = "given", None, None
+    route, trace_fit, given, seams = "given", None, None, []
     if trace is not None:
         if refine:
             # whether the trace is moved is decided by which of the two fits, below
@@ -525,14 +621,13 @@ def invert(grids, trace=None, *, surfaces=None, n_sources=None, frame=None, poin
                 given = trace
             trace = trace_fit.trace
     else:
-        try:
-            found = find_trace(stacks, frame)
-        except ValueError as problem:
-            found = None
-            if verbose:
-                print(f"no trace: {problem}", flush=True)
-        if found is not None and is_discontinuity(found):
-            route, trace_fit, trace = "step", found, found.trace
+        from .joint import drawn_traces
+
+        found = drawn_traces(stacks, frame, seams=seams)
+        if seams:
+            warnings.warn(_said_of_seams(seams), RuntimeWarning, stacklevel=2)
+        if found:
+            route, trace_fit, trace = "step", found[0], found[0].trace
         else:
             route = "rectangle"
     if verbose:
@@ -540,7 +635,8 @@ def invert(grids, trace=None, *, surfaces=None, n_sources=None, frame=None, poin
                "rectangle": "no discontinuity: inverting for a buried rectangle"}[route], flush=True)
 
     # -- the data, and the best rectangle ------------------------------------------------------------------------------
-    exclude = max(2.0 * pixel, 250.0)
+    # a trace is good to a few hundred metres, and samples nearer than that bend the fault to make up for it
+    exclude = max(2.0 * pixel, 1000.0)
     seen = None if route == "rectangle" else trace          # where the source is known to reach the surface
     beyond = 0.0
     if route != "rectangle":
@@ -572,4 +668,19 @@ def invert(grids, trace=None, *, surfaces=None, n_sources=None, frame=None, poin
         given=given)
     if given is not None and trace is given:
         trace_fit.keep()
-    return AutoResult(route, kind, trace, trace_fit, rectangle, geometry, obs, beyond, engine, heights)
+    another = None
+    if n_sources is None:
+        from .joint import another_fault
+
+        told = len(seams)
+        another = another_fault(stacks, frame, geometry.model, None if route == "rectangle" else trace,
+                                max(3.0 * pixel, 1500.0), seams)
+        if len(seams) > told:
+            warnings.warn(_said_of_seams(seams[told:]), RuntimeWarning, stacklevel=2)
+    result = AutoResult(route, kind, trace, trace_fit, rectangle, geometry, obs, beyond, engine, heights)
+    result.another, result.seams = another, seams
+    result.rectangle_rms = _rms(np.asarray(obs.ds["los"].values) - rectangle.predict(obs), obs, ramps)
+    result.rms = _rms(np.asarray(geometry.model.residual), obs, ramps)
+    if result.rms > WORSE * result.rectangle_rms:
+        warnings.warn(f"{result._worse()} Check the trace, or give the geometry", RuntimeWarning, stacklevel=2)
+    return result

@@ -5,9 +5,12 @@ fault or dike is, then solves for its shape and for the slip or opening on it. W
 [trace](#what-invert-decides-and-how-to-override-it), the [surface itself](#faults-of-given-geometry), or
 [how many sources](#several-faults-and-dikes) there are.
 
+**This mode is experimental.** It has been tried on some fifty simulated sources, four earthquakes and one magma
+intrusion. Check the trace and the dip it found before you use the slip, and read the [limits](#limits).
+
 1. A trace you give is refined on the step in the data, where there is one.
-2. Without one, the data are searched for a displacement discontinuity, and the trace is drawn
-   along it ([Trace and dip from the data](unknown-geometry.md)).
+2. Without one, the data are searched for displacement discontinuities, and the trace is drawn
+   along the one with the most motion across it ([Trace and dip from the data](unknown-geometry.md)).
 3. With no discontinuity the source is buried. A Bayesian inversion finds the best single
    rectangle, and the distributed fit starts from it.
 
@@ -34,7 +37,7 @@ model, the figures and tables of the slip, trace and dip. Among the figures, `mo
 
 | Choice | Default | Override |
 | --- | --- | --- |
-| Shear, opening or both | whichever the best rectangle favours; both only if that gains 5 in log likelihood and each is a tenth of the motion or more; on a trace, "both" is asked again (below) | `source="shear"`, `"opening"` or `"mixed"` |
+| Shear, opening or both | whichever the best rectangle favours; both only if that gains 5 in log likelihood, and 3 for every 100 samples, and each is a tenth of the motion or more; on a trace, "both" is asked again (below) | `source="shear"`, `"opening"` or `"mixed"` |
 | Sense of slip | each major component keeps the sense the rectangle found | `solve_kwargs={"polarity": (0, 0, 0)}` |
 | Depth and element size | from the source | `max_depth=`, `edge_length=` |
 | Room for slip to taper | the fault is 1.4 times as long and as wide as the best rectangle | `margin=` (0.4) |
@@ -46,6 +49,10 @@ model, the figures and tables of the slip, trace and dip. Among the figures, `mo
 
 `geometry_kwargs` go to `GeometryInversion`, and override what `invert` chose.
 
+For a layered crust give `geometry_kwargs={"engine": LayeredTDE(tables)}`. The distributed fit then uses it; the
+rectangle search stays in a uniform half-space. The magnitude in the summary takes a rigidity of 30 GPa all the same:
+`result.model.moment(crust)`, with the [`VelocityModel`](elastic-models.md#rigidity-in-the-moment) of the tables, uses the crust's own.
+
 Slip is held at zero at the ends and buried edges of the fault mesh, so the mesh is made larger than
 the source that was found. A buried fault is `1 + margin` times as long and as wide as the best
 rectangle, and at least as deep as its uncertainty allows. On a trace, the fault goes on past each
@@ -56,8 +63,9 @@ One rectangle can mislead about a traced fault, so two things are asked again of
 that follow the trace, by the evidence:
 
 - **Depth.** A rectangle of uniform slip can stop well short of slip that dies out downward. So one
-  mesh along the trace is taken 2.5 times as deep as the rectangle suggests, and the evidence is
-  found with slip held at zero from each of its depth levels down in turn. The fault goes deeper
+  mesh along the trace is taken 2.5 times as deep as the rectangle suggests, at the dip that suits
+  the trace (looked for from the rectangle's, which is far out where a trace bends), and the evidence
+  is found with slip held at zero from each of its depth levels down in turn. The fault goes deeper
   than the rectangle's depth and margin only if that gains clearly (at least 5 in log evidence, and
   3 for every 100 samples, as curvature must), and then to the shallowest level that does about as
   well as any. `max_depth=` settles the depth instead.
@@ -71,6 +79,20 @@ A given trace is moved onto the step in the data only if a fault along the moved
 data better than one along yours, each at the dip that suits it. The step places a trace only to a
 fraction of a pixel, which is enough to make a good trace worse, and a rough trace makes a flat fault
 fit badly enough to look curved. The summary says which was used.
+
+A trace that comes from the data, drawn there or moved onto the step, is taken as known to about 250 m, and the fault
+may move with it (`geometry_kwargs=dict(trace_sigma=...)`). Held to such a trace, a flat fault bends to make up for its
+errors, so a bend must gain more there: 8 in log evidence for every 100 samples, not 3. The summary says how far the
+fault lies from the trace. With `dem=` it stays on it, as the ground's elements are built to it; the bend's gain is
+asked all the same.
+
+## With GNSS stations
+
+`invert(grids, points=stations)` fits stations together with the grids; the rows come from
+[`gnss_points` or `Observations.from_points`](observations.md), in the frame you pass. Every row is weighted by its own
+error. What the model still leaves at the stations beyond their errors is estimated once and added to all of them, so
+that a few precise stations close to the fault do not decide its shape. The grids are needed: they show where the source
+is.
 
 ## Faults of given geometry
 
@@ -123,18 +145,38 @@ result = invert(grids, n_sources=2)                 # two sources, found in the 
 result = invert(grids, surfaces=main, n_sources=2)  # one given, and one more to find
 ```
 
-With several traces, their faults are first solved together as vertical ones, so that each fault's search starts
-from what the others leave. Sources not given are found one after another, each in what the ones before it leave
-unexplained: a trace along a discontinuity, or else a buried rectangle. Each traced or found fault then gets its dip
-and curvature as a single fault does, fitted to the data less what the others predict. At the end all the slip and
-opening are solved for together, the kind of each is chosen again with the shapes known, and the smoothing is chosen
-by the evidence (ABIC) rather than by cross-validation, which smooths far too much here. The result is a
+Faults that break the surface are found first, all of them by the discontinuities in the data themselves. What is then
+still missing of `n_sources` is found one after another, each in what the ones before it leave unexplained: a trace
+along a discontinuity, or else a buried rectangle. Of two buried sources, the first one found makes up for the other:
+where each is, and whether it slips or opens, can come out wrong. So they are then searched for all at once: every pair
+of thousands of rectangles is tried, in every combination of slip and opening, and the new set is kept if it leaves less
+in the data with the slip free to vary. That takes a few minutes. With several traces, the dips to start from are chosen together, from
+a coarse grid. Each line found in the data is then drawn again without the motion of the other faults, which can hide
+part of it. Each traced or found fault gets its dip as a single fault does, with the slip on the others left free, so
+that their errors are not explained by its shape, and only when all the dips are known is each asked whether it bends.
+A new shape with which all of them together fit clearly worse than before is not taken.
+At the end all the slip and opening are solved for together, the kind of each is chosen again with the shapes known,
+and the smoothing is cross-validated, as for one fault: the evidence (ABIC) can choose far too little of it on real
+data. The result is a
 [`JointResult`](../api/geometry-search.md#slipsolve.joint.JointResult): `result.faults` (each with its mesh, slip,
 moment, volume, dip and depths) and `result.model`, whose mesh holds every fault as a separate sheet.
 
-The number of sources is not found by itself: give it. Faults are separate sheets; slip does not carry from one to
-another where they meet. The depth of each traced fault is judged on the data less what the others predict, so
-with several faults depths are less certain than with one.
+The number of sources is not found by itself: give it. If you did not, and the data, or what the one fault leaves in
+them, have a step along another line, `result.another` holds that line and the summary says where it is. Faults are
+separate sheets; slip does not carry from one to another where they meet. With several faults depths are less certain
+than with one, and the data may not settle the dip of the weaker one at all: the summary then says which dips fit about
+as well.
+
+## What the summary warns of
+
+| It says | What to do |
+| --- | --- |
+| The distributed fit leaves more in the data than the rectangle it started from, or the rectangles | The fault is not where the source is: check the trace on the data, or give the geometry. Or there is more than one source: `n_sources=2`. A magma body that empties into a dike is a second one |
+| The dip reaches the end of the range searched | Do not trust the geometry: give it, or `dip_bounds=` or a noise model in `geometry_kwargs` |
+| The data do not settle the dip | Give the dip if something else shows it; the slip changes little between those named |
+| There may be another fault | `n_sources=2`, or both traces |
+| One map has a step that is the same all along, and no other map shows it | An error of the unwrapping, most likely, so it was not taken for a fault. Correct that map or mask the part. If it is a fault, give its trace |
+| The data do not settle which of the buried sources slip and which open | Give `source=`, one kind for each, if something else shows it: a crack beside a body that empties, for example, is `source=["opening", "opening"]` |
 
 ## With a DEM
 
@@ -183,3 +225,8 @@ uncertainties are larger.
 - A gap in the data can hide a step, and a surface rupture is then treated as buried. Give the
   trace if you know it.
 - Peak slip or opening depends on the smoothing; moment and volume are better constrained.
+- The error printed for a dip is the noise's alone, and too small. In tests on 16 flat faults the dips found were off by
+  1 degree in the middle and 6.5 at most, where 0.5 and 2 were printed.
+- A mildly bent fault can come out flat: "flat" means that the data do not ask for a bend.
+- A source found in the data dips by about 10 degrees at least. Give a flat sill as [points](#faults-of-given-geometry).
+- Of two buried sources the weaker one is only roughly placed, and its size depends most on the smoothing.

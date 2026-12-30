@@ -1162,6 +1162,23 @@ def test_the_curve_turns_up_at_both_ends(setup):
     assert 0 < curve.attrs["best_rank"] < 2 * inversion.basis.n_basis
 
 
+def test_the_curve_can_stop_once_it_only_rises(setup, monkeypatch):
+    """The weakest weights are the slowest to solve, and say nothing once the score has risen well past its best."""
+    _, _, _, inversion = setup
+    weights = np.logspace(-5, 3, 9)
+    whole = R.blocked_cv_curve(inversion, weights, n_folds=4, rank=False)
+    tried = []
+    score = R._score_folds
+    monkeypatch.setattr(R, "_score_folds",
+                        lambda inv, problems, w, **kw: tried.append(w) or score(inv, problems, w, **kw))
+    stopped = R.blocked_cv_curve(inversion, weights, n_folds=4, rank=False, stop_above=1.02)
+    assert len(tried) < len(weights) and tried == sorted(tried, reverse=True)
+    left_out = ~np.isin(weights, tried)
+    assert np.all(np.isinf(stopped["cv_rms"].values[left_out])) and not stopped["converged"].values[left_out].any()
+    np.testing.assert_allclose(stopped["cv_rms"].values[~left_out], whole["cv_rms"].values[~left_out])
+    assert stopped.attrs["best_smoothing"] == whole.attrs["best_smoothing"]
+
+
 def test_a_fold_that_starves_a_tracks_ramp_is_refused(setup):
     """Unconstrained nuisance columns make a held-out block unpredictable.
 

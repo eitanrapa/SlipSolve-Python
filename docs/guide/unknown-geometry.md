@@ -2,8 +2,9 @@
 
 Most of `slipsolve` takes the fault's geometry as given. Two tools find it instead:
 
-- [`refine_trace`](../api/geometry-search.md#slipsolve.discontinuity.refine_trace) and
-  [`find_trace`](../api/geometry-search.md#slipsolve.discontinuity.find_trace) put the surface
+- [`refine_trace`](../api/geometry-search.md#slipsolve.discontinuity.refine_trace),
+  [`find_trace`](../api/geometry-search.md#slipsolve.discontinuity.find_trace) and
+  [`find_traces`](../api/geometry-search.md#slipsolve.discontinuity.find_traces) put the surface
   trace of a fault or dike on the step in the displacement data;
 - [`GeometryInversion`](../api/geometry-search.md#slipsolve.geometry.GeometryInversion) finds how
   the fault goes down from that trace, as a curved surface that is no rougher than the data require.
@@ -38,8 +39,9 @@ dike that reaches it. At stations a kilometre apart along the given trace, each 
 across strike. At each candidate position every track is fitted with its own straight line on each
 side. A station counts only if the data call for a sharp jump: at least `threshold` (5) standard
 errors, and a better fit than a kink without a jump, than a smooth curve, and than the same step
-blurred as a buried source blurs it. The accepted positions, which must agree with their neighbours,
-are joined by a smooth correction to the given trace.
+blurred as a buried source blurs it. Where the data are too curved for straight lines, as beside a
+gently dipping fault, each side gets a parabola. The accepted positions, which must agree with their
+neighbours, are joined by a smooth correction to the given trace.
 
 So the trace **moves only where the data show a step**. It is kept where they show none: along a
 blind section, a dike or fault whose top is more than a few hundred metres down, a decorrelated
@@ -63,13 +65,26 @@ refined `trace`, the `initial` one, the offset between them and its standard dev
 station, and each track's jump there (`step`). Give the grids at full resolution, not quadtree
 samples. The ends of the trace are kept: `refine_trace` does not lengthen a fault.
 
-`find_trace(grids, frame)` needs no sketch: it follows the strongest displacement gradients, extends
-the line past both ends for as long as it finds steps, and refines it. It draws one through-going
-trace. For a segmented rupture, or a step not much above the noise, sketch a line by hand and give it
-to `refine_trace`. In either case, look at the result on the data before using it.
+Two functions need no sketch:
+
+- `find_traces(grids, frame)` draws every separate trace. It tests each place at each strike for a jump
+  between straight lines fitted to the data on its two sides, follows the strongest for as long as it
+  stands above the rest of the scene, then the strongest elsewhere, and refines each line. The result is
+  a list, the line with the most motion across it first.
+- `find_trace(grids, frame)` draws one line through the strongest displacement gradients of the whole
+  scene, and refines it. It suits a rupture with gaps in it. Where two faults nearly meet, its line can
+  go from one to the other.
+
+For a step not much above the noise, sketch a line by hand and give it to `refine_trace`. In every case,
+look at the result on the data before using it.
 
 A decorrelated strip or a phase-unwrapping error along the fault can look like a step or hide one.
 Mask those first.
+
+Away from the fault, a block of a map that the unwrapping left a whole fringe off has a step along its
+edge too. That step is the same all along and only one map shows it, where a fault's dies out toward its
+ends and shows from other look directions. `found.seam` names the map if a line looks like that. With one
+map, or where no other covers the line, there is no telling: look at the map.
 
 ## The dip
 
@@ -85,10 +100,15 @@ smoothing weight has to be chosen before geometries are compared.
 **Curvature only if the data require it.** The search fits a uniform dip first, then faults that
 curve only down dip (`"listric"`), only along strike (`"along-strike"`) or both, each over a ladder
 of `tau`. The uniform dip is kept unless the best curved fault beats it by 5 in natural-log evidence
-*and* by 3 per 100 data samples. If it does, the smoothest curved fault within 5 of the best is chosen.
+*and* by 3 per 100 data samples (8 per 100 where the trace is only roughly known, `trace_sigma`). If it
+does, the smoothest curved fault within 5 of the best is chosen.
 The second condition is there because the evidence alone trusts the model more than it deserves: the
 slip is piecewise linear and the crust idealised, and those errors can be "explained" by a little
 curvature.
+
+**Where the data do not settle the dip**, the summary says which uniform dips fit them about as well as
+the best (`dips_alike`). This is common for the weaker of two faults side by side. A dip that reaches
+the end of the range searched (`at_limit`) draws a warning: do not trust that geometry.
 
 **The trace is honoured, and smoothness grows with depth**, as resolution falls:
 
@@ -109,13 +129,15 @@ curvature.
 | `shear`, `tensile` | which dislocations are solved for; see [Opening](opening.md) |
 | `shift_sigma` | lets the whole fault move sideways from the trace, for a blind fault |
 | `tilt_sigma`, `bend` | with `shift_sigma`, let the strike differ from the trace's, and the fault bend in map view |
+| `trace_sigma` | lets the fault move with a trace known only to so many metres, one drawn from the data say: a fault held to such a trace bends to make up for its errors |
 | `dip_prior` | `(mean, sd)` of the average dip, degrees |
 | `pivot` | `(depth, dip)` about which the dip turns a blind fault |
 | `reference` | a flat source's displacements (`RectangleFit.predict(obs)`); curvature must then explain what it misses |
 | `workers` | by default threads; above 1, processes for the Green's functions, and the script then needs `if __name__ == "__main__":` |
 
 `fit()` takes `required_gain` (to ask more or less of curvature), `families`, `taus`, `initial_dip`,
-`solve_kwargs` for the final slip solve (`polarity`, `strike`, `dip`, `smoothing`), and
+`keep_dip` (where to start unless another dip is much better), `solve_kwargs` for the final slip solve
+(`polarity`, `strike`, `dip`, `smoothing`), and
 `slip_edge_length` / `slip_depths` for a finer mesh for the final slip model. The final smoothing is
 cross-validated when a noise model weights the data, and otherwise the one the evidence favours.
 
@@ -130,6 +152,8 @@ A [`GeometryFit`](../api/geometry-search.md#slipsolve.geometry.GeometryFit):
 | `planar_dip`, `planar_dip_std` | the best uniform dip |
 | `gain`, `best_curved_gain` | log evidence over the uniform dip |
 | `candidates` | every fitted geometry with its evidence and curvature |
+| `dip_scan`, `dips_alike` | the log evidence at each uniform dip tried first, and those the data fit about as well as the best |
+| `at_limit` | the end of the range of dips that the fit reached, if it did |
 | `covariance` | the noise model used |
 | `mesh`, `inversion`, `model` | the fitted fault and the slip on it |
 | `mesh_at(edge_length=...)` | the same surface meshed at any resolution |
@@ -143,8 +167,9 @@ the trace's left, above 90 toward its right. Plot the model with
 - Resolution falls with depth. In synthetic tests with a few millimetres of noise, the dip was
   recovered to a few degrees or better over most of the slipping area, but it was off by more than
   10 degrees near the bottom of one fault that curved both down dip and along strike.
-- `dip_std` is conditional on the noise model, the mesh, the slip prior and the chosen family.
-  Errors in those can move the dip by more than it says.
+- `dip_std` is conditional on the noise model, the mesh, the slip prior and the chosen family. Errors in
+  those can move the dip by more than it says. On 16 simulated flat ruptures whose trace was drawn from
+  the data, the dips were off by 1 degree in the middle and 6.5 at most, where 0.5 and 2 were printed.
 - Where there is little slip there is little information on the dip, and the smoothness prior fills
   it in. Read the dip field together with the slip.
 - "A varying dip is not required" means that the data cannot tell, not that the fault is planar.

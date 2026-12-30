@@ -1371,11 +1371,14 @@ def _warn_narrow_blocks(inversion, folds):
 
 
 def blocked_cv_curve(inversion, weights, n_folds=8, direction="auto",
-                     rank=True, folds=None, **solve_kwargs):
+                     rank=True, folds=None, stop_above=None, **solve_kwargs):
     """`blocked_cross_validation` over a sweep, plus where it minimises.
 
     `folds` is a fold map to use instead of `blocked_folds`' slabs, such as
-    `cell_folds`' on a network of blocks.
+    `cell_folds`' on a network of blocks. With `stop_above`, the sweep from the
+    largest weight down ends once the score has been more than that many times
+    the best for two weights running; the weights left get an infinite score. The
+    weakest are ill conditioned, and can take longer than all the others.
 
     Returns an `xarray.Dataset` on `smoothing` carrying `cv_rms`,
     `cv_rms_spread`, `cv_rms_worst`, `converged`, (with a covariance
@@ -1413,8 +1416,16 @@ def blocked_cv_curve(inversion, weights, n_folds=8, direction="auto",
     # Swept large to small for the reason `l_curve` gives: a smoother problem is
     # better conditioned and converges in fewer iterations, and the sweep's cost
     # is dominated by its roughest end.
-    rows = [_score_folds(inversion, problems, w, **solve_kwargs)
-            for w in weights[::-1]][::-1]
+    rows, best, above = [], np.inf, 0
+    for w in weights[::-1]:
+        if stop_above is not None and above >= 2:
+            rows.append({**dict.fromkeys(rows[-1], np.inf), "converged": False})
+            continue
+        rows.append(_score_folds(inversion, problems, w, **solve_kwargs))
+        score = float(rows[-1].get("cv_rms_profiled", rows[-1]["cv_rms"]))
+        best = min(best, score)
+        above = above + 1 if stop_above is not None and score > stop_above * best else 0
+    rows = rows[::-1]
 
     names = ["cv_rms", "cv_rms_spread", "cv_rms_worst"]
     if "cv_whitened_rms" in rows[0]:
