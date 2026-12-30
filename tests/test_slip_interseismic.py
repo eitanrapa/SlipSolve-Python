@@ -179,6 +179,116 @@ def test_blocks_plus_back_slip_is_the_arctangent():
     assert abs(rigid[3] + surface[3]) < 0.2 * _RATE
 
 
+# -- motion across a fault ------------------------------------------------------------------
+_CLOSING = 4.0 * _MM        # m/yr: how fast the blocks close across the fault in these tests
+_DEEP = 18e3
+
+
+def _leaning(cross, sideways=0.0, **kwargs):
+    """`(inversion, poles)`: an east-running fault moved north by `cross(s, z)`, its two blocks closing on each other."""
+    trace = FaultTrace(np.array([-120.8, -119.2]), np.array([36.0, 36.0]), name="ew")
+    frame = trace.local_frame()
+    flat = FaultMesh.vertical(trace, frame, max_depth=_DEEP, edge_length=3e3)
+    nodes = flat.nodes.copy()
+    nodes[:, 1] += cross(flat.params[:, 0], flat.params[:, 1])
+    mesh = FaultMesh(nodes, flat.triangles, flat.params, frame=frame, attrs=flat.attrs)
+    x, y = (v.ravel() for v in np.meshgrid(np.linspace(-90e3, 90e3, 7), [-80e3, -50e3, 50e3, 80e3]))
+    zero = np.zeros(x.size)
+    obs = gnss_observations(*frame.to_lonlat(x, y), zero, zero, zero, 1e-3, 1e-3, 3e-3, frame)
+    blocks = np.where(obs.ds["y"].values > 0, "north", "south")
+    inv = InterseismicInversion(mesh, obs, blocks=blocks, faults=kwargs.pop("faults", ("north", "south")), **kwargs)
+    east, north, _ = _axes_at([frame.origin_lon, frame.origin_lat])
+    return inv, {"north": EulerPole(sideways * east - _CLOSING * north), "south": EulerPole(0.0 * north)}
+
+
+def _moving(inv, poles):
+    """The rows' velocities under the blocks' rotations alone."""
+    ds = inv.obs.ds
+    lon, lat = inv.obs.frame.to_lonlat(ds["x"].values, ds["y"].values)
+    out = np.zeros(inv.obs.n)
+    for name, pole in poles.items():
+        rows = inv.blocks == name
+        out[rows] = sum(v[rows] * ds[f"look_{c}"].values[rows] for v, c in zip(pole.velocity(lon, lat), "enu"))
+    return out
+
+
+def _tilt(degrees):
+    """Moves a fault north with depth, so that it dips `degrees` to the north (past 90: to the south)."""
+    return lambda s, z: -z / np.tan(np.radians(degrees))
+
+
+def _sway(s, z):
+    """Upright on the whole, its patches leaning up to 20 degrees either way."""
+    return z * np.tan(np.radians(20.0)) * np.sin(2 * np.pi * s / 40e3)
+
+
+def test_a_wavy_upright_fault_does_not_thrust():
+    """An uneven strike-slip fault leans both ways and bends: its patches take neither the closing nor the sideways motion as dip-slip."""
+    for sideways in (0.0, _RATE):
+        inv, poles = _leaning(_sway, sideways=sideways)
+        assert inv.mesh.dip.min() < 72.0, "some patches lean well past any limit on their own"
+        v_s, v_d = inv.long_term_slip(poles)
+        assert np.all(v_d == 0.0)
+    # What nothing takes up is in the table, beside the dip each segment was judged by.
+    obs = Observations(inv.obs.ds.assign(los=("obs", _moving(inv, poles))))
+    model = InterseismicInversion(inv.mesh, obs, blocks=inv.blocks, faults=("north", "south")).solve(smoothing=1e4, coupling=(0.0, 1e-9))
+    table = model.fault_table()
+    assert table["dip"].iloc[0] > 88.0 and table["dip_rate"].iloc[0] == 0.0
+    assert table["across_rate"].iloc[0] == pytest.approx(-1e3 * _CLOSING, abs=0.1), "closing, so negative"
+    assert model.options["dip_slip"] == [False]
+
+
+@pytest.mark.parametrize("dip", [30.0, 60.0, 120.0])
+def test_a_dipping_fault_takes_the_closing_as_reverse_slip(dip):
+    inv, poles = _leaning(_tilt(dip))
+    v_s, v_d = inv.long_term_slip(poles)
+    assert np.allclose(np.abs(v_d), _CLOSING / np.cos(np.radians(min(dip, 180.0 - dip))), rtol=2e-3)
+    assert np.abs(v_s).max() < 0.02 * _CLOSING
+    # Reverse: the block above the fault goes up. Positive dip-slip lifts the left (north) one.
+    assert np.all(np.sign(v_d) == (1.0 if dip < 90.0 else -1.0))
+    n = inv.mesh.n_elements
+    top = inv.mesh.params[:, 1] == 0.0
+    y = np.interp(0.0, inv.mesh.nodes[top, 0], inv.mesh.nodes[top, 1]) + np.array([500.0, -500.0])
+    up = HalfSpaceTDE().forward(inv.mesh, np.r_[np.zeros(n), np.full(n, v_d.mean())], np.zeros(2), y)[:, 2]
+    assert (up[0] > up[1]) == (dip < 90.0)
+
+
+def test_a_dipping_faults_steep_patches_are_bounded():
+    """A listric fault, upright at the surface: slip matching the closing there would be unbounded."""
+    inv, poles = _leaning(lambda s, z: -25e3 * (z / _DEEP) ** 3)
+    assert inv.mesh.dip.max() > 84.0 and inv.mesh.dip.min() < 30.0
+    _, v_d = inv.long_term_slip(poles)
+    assert np.abs(v_d).max() < 4.0 * _CLOSING
+    deep = inv.mesh.params[:, 1] < -12e3
+    assert np.allclose(np.abs(v_d[deep]) * np.hypot(*inv._fault_axes()[2][deep, :2].T), _CLOSING, rtol=5e-3)
+
+
+def test_each_segment_is_judged_by_its_own_dip():
+    half = lambda s, z: np.where(s > 0.5 * s.max() + 5e3, 1.0, 0.0) * _tilt(50.0)(s, z)
+    span = _leaning(half)[0].mesh.params[:, 0].max()
+    middle = 0.5 * span + 5e3
+    inv, poles = _leaning(half, faults=[[(None, middle, "north", "south"), (middle, None, "north", "south")]])
+    _, v_d = inv.long_term_slip(poles)
+    s = inv.mesh.params[:, 0]
+    assert np.all(v_d[s < middle - 4e3] == 0.0)
+    assert np.allclose(v_d[s > middle + 4e3], _CLOSING / np.cos(np.radians(50.0)), rtol=0.01)
+
+
+def test_dip_slip_can_be_set_by_hand():
+    steep, poles = _leaning(_tilt(82.0))
+    assert np.all(steep.long_term_slip(poles)[1] == 0.0)
+    forced, _ = _leaning(_tilt(82.0), dip_slip=True)
+    assert np.allclose(forced.long_term_slip(poles)[1], _CLOSING / np.cos(np.radians(82.0)), rtol=2e-3)
+    quiet, _ = _leaning(_tilt(45.0), dip_slip=[False])
+    assert np.all(quiet.long_term_slip(poles)[1] == 0.0)
+    same, _ = _leaning(_tilt(45.0), dip_slip=[None])
+    assert np.all(same.long_term_slip(poles)[1] > 0.0)
+    with pytest.raises(ValueError, match="upright"):
+        _leaning(_tilt(90.0), dip_slip=True)
+    with pytest.raises(ValueError, match="dip_slip has 2 entries for 1"):
+        _leaning(_tilt(45.0), dip_slip=[True, False])
+
+
 def test_left_and_right_swapped_warns():
     trace, frame = _east_west()
     mesh = FaultMesh.vertical(trace, frame, max_depth=15e3, edge_length=30e3)

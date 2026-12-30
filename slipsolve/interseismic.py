@@ -52,7 +52,10 @@ so an interseismic inversion on a plane per track rests on the GNSS and the near
 A signal of known shape, such as a forward model's prediction of a past earthquake's relaxation,
 goes in beside the back-slip as a pattern with a free amplitude (`patterns=`, `slipsolve.patterns`).
 
-**Not here:** tensile slip (a fault-normal relative rate on a vertical fault gets no back-slip).
+**Motion across a fault** is dip-slip on a dipping one, `rate / cos(dip)`. A steep one, judged by its
+whole surface, takes none: `dip_slip=` in `InterseismicInversion`.
+
+**Not here:** tensile slip, so the motion across a steep fault gets no back-slip.
 """
 
 import warnings
@@ -88,9 +91,12 @@ _ARC_TOLERANCE = 1.0
 #: How many of a block's nearest rows say which side of a segment it lies on.
 _SIDE_ROWS = 10
 
-#: Faults steeper than this have no dip-slip long-term rate: horizontal fault-normal motion
-#: across a near-vertical plane would be a dip-slip of `rate / cos(dip)`, unbounded.
-MAX_DIP_FOR_DIP_SLIP = 85.0
+#: A fault segment dipping more than this, its whole surface taken together, takes none of its
+#: blocks' motion across it as dip-slip: that would be `rate / cos(dip)`, unbounded towards
+#: vertical, and faults this steep mostly slip sideways. `dip_slip=` overrules it.
+MAX_DIP_FOR_DIP_SLIP = 75.0
+#: Past this no dip-slip stands for a motion across the fault, whatever `dip_slip=` says.
+_UPRIGHT = 89.0
 
 
 def _axes(lon, lat):
@@ -320,7 +326,7 @@ def coupling_bounds(long_term, coupling=(0.0, 1.0)):
     `long_term` is `(V_s, V_d)`; `coupling` the range allowed. The box is the corners'
     back-slip, so a node's rake is not pinned to its long-term rake: the components are
     bounded separately. A component with no long-term rate has coinciding limits, so it
-    is fixed at zero, not solved for: on a vertical fault there is no dip-slip deficit.
+    is fixed at zero, not solved for: on a steep fault there is no dip-slip deficit.
     """
     out = {}
     for key, rate in zip(("strike", "dip"), long_term):
@@ -344,6 +350,13 @@ class InterseismicInversion(SlipInversion):
     (`True`: all). `patterns` adds velocity signals of known shape with free amplitudes
     (`Pattern`, whose `time` is ignored here).
 
+    `dip_slip` says which faults take the motion of their blocks across them as dip-slip:
+    `True`, `False` or `None`, for all or one entry per fault. `None`, the default, goes by the
+    dip of each segment's whole surface: up to `MAX_DIP_FOR_DIP_SLIP` it does. An uneven
+    strike-slip fault has leaning patches, and none of them thrusts. What a steep fault leaves
+    is a step in velocity at its trace, `across_rate` in `InterseismicModel.fault_table`: taking
+    it up needs opening, which is not here.
+
     `ramp` is per track, as ever: `{"gnss": "none", "*": "linear"}`. `nuisance_prior`
     limits a ramp or a rotation; see `SlipInversion`, and note
     that it needs rows weighted by one over their noise (`normalize="none"`).
@@ -361,7 +374,8 @@ class InterseismicInversion(SlipInversion):
     cv_in_noise_units = True
 
     def __init__(self, mesh, obs, blocks=None, faults=None, engine=None, ramp="none", basis="node",
-                 velocity_model=None, covariance=None, nuisance_prior=None, frame_looks=True, strain=(), patterns=()):
+                 velocity_model=None, covariance=None, nuisance_prior=None, frame_looks=True, strain=(), patterns=(),
+                 dip_slip=None):
         self.blocks = None if blocks is None else np.asarray(blocks, dtype=str)
         extra, self.block_centres = None, {}
         if self.blocks is not None:
@@ -397,6 +411,9 @@ class InterseismicInversion(SlipInversion):
                 raise ValueError(f"faults names blocks with no rows: {unknown}; "
                                  f"the blocks are {sorted(self.block_centres)}")
             self._check_sides()
+            self._least_lean = self._dip_slip_segments(dip_slip)
+        elif dip_slip is not None:
+            raise ValueError("dip_slip is about the blocks' motion across a fault, so it needs faults=")
 
     def _basis_arc(self):
         """Each basis function's arc length along its fault."""
@@ -411,23 +428,55 @@ class InterseismicInversion(SlipInversion):
         """
         ds = self.obs.ds
         x, y = ds["x"].values.astype(float), ds["y"].values.astype(float)
-        element_faults = np.repeat(np.arange(len(self.faults)),
-                                   np.asarray(self.mesh.attrs.get("joined_elements", [self.mesh.n_elements])))
+        for f, start, end, left, right, on in self._segment_elements():
+            if not on.any() or left == right:
+                continue
+            normal = self.mesh.normals[on][:, :2].mean(axis=0)
+            centre = self.mesh.centroids[on][:, :2].mean(axis=0)
+            for name, sign in ((left, 1.0), (right, -1.0)):
+                rows = np.flatnonzero(self.blocks == name)
+                nearest = rows[np.argsort(np.hypot(x[rows] - centre[0], y[rows] - centre[1]))[:_SIDE_ROWS]]
+                if sign * np.median((x[nearest] - centre[0]) * normal[0] + (y[nearest] - centre[1]) * normal[1]) < 0:
+                    warnings.warn(f"fault {f}, arc {start / 1e3:.0f}-{end / 1e3:.0f} km: block {name!r} was given as "
+                                  f"the {'left' if sign > 0 else 'right'} of the trace, but its nearest rows lie "
+                                  "on the other side; check (left, right)", RuntimeWarning, stacklevel=3)
+
+    def _segment_elements(self):
+        """`(fault, start, end, left, right, on)` per segment: `on` picks its elements."""
+        faults = np.repeat(np.arange(len(self.faults)),
+                           np.asarray(self.mesh.attrs.get("joined_elements", [self.mesh.n_elements])))
         arc = self.mesh.element_params[:, 0]
         for f, segments in enumerate(self.faults):
             for start, end, left, right in segments:
-                on = (element_faults == f) & (arc >= start) & (arc <= end)
-                if not on.any() or left == right:
-                    continue
-                normal = self.mesh.normals[on][:, :2].mean(axis=0)
-                centre = self.mesh.centroids[on][:, :2].mean(axis=0)
-                for name, sign in ((left, 1.0), (right, -1.0)):
-                    rows = np.flatnonzero(self.blocks == name)
-                    nearest = rows[np.argsort(np.hypot(x[rows] - centre[0], y[rows] - centre[1]))[:_SIDE_ROWS]]
-                    if sign * np.median((x[nearest] - centre[0]) * normal[0] + (y[nearest] - centre[1]) * normal[1]) < 0:
-                        warnings.warn(f"fault {f}, arc {start / 1e3:.0f}-{end / 1e3:.0f} km: block {name!r} was given as "
-                                      f"the {'left' if sign > 0 else 'right'} of the trace, but its nearest rows lie "
-                                      "on the other side; check (left, right)", RuntimeWarning, stacklevel=3)
+                yield f, start, end, left, right, (faults == f) & (arc >= start) & (arc <= end)
+
+    def segment_dips(self):
+        """The dip of each fault segment's whole surface, degrees, in `fault_table`'s order.
+
+        That of the area-weighted mean normal, so a surface leaning both ways about upright is upright.
+        """
+        normals, areas = self.mesh.normals, self.mesh.areas
+        across = areas * np.hypot(normals[:, 0], normals[:, 1])
+        return np.array([np.degrees(np.arctan2(across[on].sum(), abs((areas * normals[:, 2])[on].sum()))) if on.any() else np.nan
+                         for *_, on in self._segment_elements()])
+
+    def _dip_slip_segments(self, dip_slip):
+        """The least horizontal part of the dip vector each segment's dip-slip is worked out with, NaN where it takes none.
+
+        A steep patch of a dipping segment is held to it: `rate / cos(dip)` grows without limit there.
+        """
+        wanted = [dip_slip] * len(self.faults) if dip_slip is None or isinstance(dip_slip, (bool, np.bool_)) else list(dip_slip)
+        if len(wanted) != len(self.faults):
+            raise ValueError(f"dip_slip has {len(wanted)} entries for {len(self.faults)} faults")
+        limit = np.cos(np.radians(MAX_DIP_FOR_DIP_SLIP))
+        out = []
+        for (f, start, end, left, right, _), dip in zip(self._segment_elements(), self.segment_dips()):
+            takes = dip <= MAX_DIP_FOR_DIP_SLIP if wanted[f] is None else bool(wanted[f])
+            if takes and dip > _UPRIGHT and left != right:
+                raise ValueError(f"dip_slip: fault {f}, arc {start / 1e3:.0f}-{end / 1e3:.0f} km, is upright "
+                                 f"({dip:.1f} degrees), and no dip-slip stands for a motion across it")
+            out.append(min(limit, np.cos(np.radians(dip))) if takes else np.nan)
+        return np.array(out)
 
     def _fault_axes(self):
         """Each basis function's map position and unit strike and dip vectors."""
@@ -470,9 +519,21 @@ class InterseismicInversion(SlipInversion):
         The left block's velocity minus the right's, at the basis function's map position, in
         the frame's axes, `strain` (`{block: (exx, exy, eyy)}`) included where given. `V_s`
         is its component along the element's own strike vector, so negative on a right-lateral
-        fault. `V_d` is the dip-slip whose horizontal part matches the across-strike component,
-        and zero on faults steeper than `MAX_DIP_FOR_DIP_SLIP`.
+        fault. `V_d` is the dip-slip whose horizontal part matches the component across the
+        fault, on the segments that take any (`dip_slip=`), and zero on the others. A dipping
+        segment's patches steeper than `MAX_DIP_FOR_DIP_SLIP` get less, down to none at upright.
         """
+        relative, strike, dip = self._relative_motion(poles, strain)
+        v_s = np.einsum("ij,ij->i", relative, strike[:, :2])
+        across = np.einsum("ij,ij->i", relative, dip[:, :2])
+        v_d = np.zeros_like(v_s)
+        for (*_, on), least in zip(self._segment_masks(), self._least_lean):
+            if np.isfinite(least):
+                v_d[on] = across[on] / np.maximum(np.sum(dip[on, :2] ** 2, axis=1), least ** 2)
+        return v_s, v_d
+
+    def _relative_motion(self, poles, strain=None):
+        """`(relative, strike, dip)` per basis function: the left block's horizontal velocity minus the right's, and the unit vectors."""
         if self.faults is None:
             raise ValueError("long_term_slip needs faults= (or pass rate= to solve)")
         points, strike, dip = self._fault_axes()
@@ -487,13 +548,7 @@ class InterseismicInversion(SlipInversion):
             ve, vn = ve_left - ve_right, vn_left - vn_right
             vx, vy, _ = frame_looks(frame, points[on, 0], points[on, 1], ve, vn, np.zeros_like(ve))
             relative[on, 0], relative[on, 1] = vx, vy
-        v_s = np.einsum("ij,ij->i", relative, strike[:, :2])
-        horizontal = np.sum(dip[:, :2] ** 2, axis=1)
-        flat_enough = horizontal > np.cos(np.radians(MAX_DIP_FOR_DIP_SLIP)) ** 2
-        v_d = np.zeros_like(v_s)
-        v_d[flat_enough] = (np.einsum("ij,ij->i", relative[flat_enough], dip[flat_enough, :2])
-                            / horizontal[flat_enough])
-        return v_s, v_d
+        return relative, strike, dip
 
     def rigid_poles(self, far=None):
         """`{block: EulerPole}` fitted with no fault at all: the first half of `rigid_motion`."""
@@ -599,7 +654,8 @@ class InterseismicInversion(SlipInversion):
     def _model(self, x, result, smoothing, smooth_matrix, options):
         options = dict(options)
         options.update(block_centres=self.block_centres, frame_looks=self.use_frame_looks,
-                       faults=self.faults, boundary_scale=self.boundary_scale)
+                       faults=self.faults, boundary_scale=self.boundary_scale,
+                       dip_slip=None if self.faults is None else np.isfinite(self._least_lean).tolist())
         return InterseismicModel(self, x, result, smoothing, smooth_matrix, options)
 
     def __repr__(self):
@@ -670,12 +726,13 @@ class InterseismicModel(SlipModel):
         return self.ramp_design[:, rows] @ self.ramp[rows]
 
     def fault_table(self):
-        """One row per fault segment: its arc range, blocks, long-term rates, coupling and moment deficit.
+        """One row per fault segment: its arc range, blocks, dip, long-term rates, coupling and moment deficit.
 
         Rates in mm/yr, in the package's sign (negative strike-slip is right-lateral);
-        `coupling` is the mean over all of the segment's nodes, whatever their depth, and
-        `moment` the deficit rate of the back-slip on them, N m/yr. A saved model reads this
-        only with its inversion.
+        `across_rate` is the blocks' motion across the segment (positive apart), which only a
+        segment with a `dip_rate` takes up. `coupling` is the mean over all of the segment's
+        nodes, whatever their depth, and `moment` the deficit rate of the back-slip on them,
+        N m/yr. A saved model reads this only with its inversion.
         """
         import pandas as pd
 
@@ -687,15 +744,18 @@ class InterseismicModel(SlipModel):
         v_s, v_d = self.long_term_slip
         coupling = self.coupling
         n = self.basis.n_basis
+        relative, strike, _ = inversion._relative_motion(self.poles, self.strain)
+        apart = relative[:, 0] * strike[:, 1] - relative[:, 1] * strike[:, 0]
         rows = []
-        for fault, start, end, left, right, on in inversion._segment_masks():
+        for (fault, start, end, left, right, on), dip in zip(inversion._segment_masks(), inversion.segment_dips()):
             mask = np.r_[on, on].astype(float)
             x = np.r_[self.x[:2 * n] * mask, self.x[2 * n:]]
-            rows.append(dict(fault=fault, arc_start_km=start / 1e3, arc_end_km=end / 1e3, left=left, right=right,
+            rows.append(dict(fault=fault, arc_start_km=start / 1e3, arc_end_km=end / 1e3, left=left, right=right, dip=dip,
                              strike_rate=1e3 * float(v_s[on].mean()) if on.any() else np.nan,
                              strike_rate_min=1e3 * float(v_s[on].min()) if on.any() else np.nan,
                              strike_rate_max=1e3 * float(v_s[on].max()) if on.any() else np.nan,
                              dip_rate=1e3 * float(v_d[on].mean()) if on.any() else np.nan,
+                             across_rate=1e3 * float(apart[on].mean()) if on.any() else np.nan,
                              coupling=float(np.nanmean(coupling[on])) if on.any() and np.isfinite(coupling[on]).any() else np.nan,
                              moment=with_solution(self, x).moment()))
         return pd.DataFrame(rows)

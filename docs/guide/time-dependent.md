@@ -301,8 +301,14 @@ result.moment()                                      # the moment deficit rate, 
   far field.
 - **Screen the velocities first** (`screen_velocities`). Subsiding basins and landslides move
   stations by mm/yr to cm/yr, horizontals included, and they bias the locking depth.
-- **Vertical faults get no dip-slip deficit** (fault-normal rates would need opening). A forward
-  model's field, such as a past earthquake's relaxation, goes in as a pattern (`patterns=`).
+- **A steep fault takes none of the motion across it.** On a dipping fault that motion is dip-slip,
+  the rate over the cosine of the dip, which grows without limit towards vertical. So each segment
+  goes by its whole surface: steeper than 75°, it takes none, because an uneven strike-slip fault has
+  leaning patches and bends, and none of them should thrust. `dip_slip=` sets it by hand, for all
+  faults or one entry each. What is left is a step in velocity at the trace, the `across_rate` of
+  `fault_table()`: taking it up would need opening.
+- **A forward model's field**, such as a past earthquake's relaxation, goes in as a pattern
+  (`patterns=`).
 - **Everything is in m/yr**, including `rms_min` and `strike=`/`dip=`. `moment_magnitude` is
   one year's worth.
 
@@ -325,7 +331,7 @@ faults = [[(None, junction, "bay", "pacific"), (junction, None, "east", "salinia
 inversion = InterseismicInversion(mesh, obs, blocks=block_labels(obs, polygons), faults=faults, strain=("east",))
 result = inversion.solve(smoothing=lam, sides=("bottom",))       # only the bottom pinned: a sheet's end may be a junction
 
-result.fault_table()    # per segment: its blocks, long-term rate, mean coupling, moment deficit
+result.fault_table()    # per segment: its blocks, dip, long-term rates, mean coupling, moment deficit
 result.block_table()    # per block: rms of the data, less the rotation, and of the residual
 result.strain           # {block: (exx, exy, eyy)}, m/yr per 1000 km
 folds = cell_folds(obs, cell=50e3, n_folds=8, groups=blocks)     # blocked_cv_curve(..., folds=folds)
